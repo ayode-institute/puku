@@ -10,9 +10,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/ayode-institute/puku/internal/api"
@@ -41,6 +43,17 @@ func NewHandler(ctx context.Context, opts Options) (http.Handler, func(), error)
 	resolved, err := index.ResolveRoot(worktree)
 	if err != nil {
 		return nil, nil, err
+	}
+	if _, err := os.Stat(index.IndexPath(home, resolved)); err != nil {
+		if !os.IsNotExist(err) {
+			return nil, nil, err
+		}
+		if opts.Logger != nil {
+			opts.Logger.Printf("puku index missing for %s; building", resolved)
+		}
+		if _, err := index.Build(index.Options{Home: home, Root: resolved}); err != nil && !errors.Is(err, index.ErrIndexExists) {
+			return nil, nil, fmt.Errorf("build puku index for %s: %w", resolved, err)
+		}
 	}
 	querier := api.NewLocalQuerier(home)
 	srv := mcp.NewServer(querier, resolved, opts.Version)
