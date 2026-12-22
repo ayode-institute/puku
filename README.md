@@ -1,0 +1,240 @@
+<!--
+© 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the repository root.
+https://ayode.institute
+-->
+
+# Puku
+
+Puku is a local code-graph index and query service for source repositories. It
+builds a persistent graph of files, symbols, calls, references, imports, and
+methods, then serves dependency queries through a CLI, a local daemon, and a
+stdio MCP server.
+
+Puku owns indexing and query execution once, instead of requiring every
+repository and agent workflow to implement its own graph builder. Indexed
+repositories are read-only; Puku writes only to its own cache directory and
+local daemon socket.
+
+## Contents
+
+- [Status](#status)
+- [Install](#install)
+- [Build and test](#build-and-test)
+- [Index lifecycle](#index-lifecycle)
+- [Query commands](#query-commands)
+- [MCP server and daemon](#mcp-server-and-daemon)
+- [Storage and safety](#storage-and-safety)
+- [Supported languages](#supported-languages)
+- [Implementation plan](#implementation-plan)
+- [License](#license)
+- [About ĀYŌDÈ](#about-āyōdè)
+
+## Status
+
+Phase 1 covers code-graph indexing and queries only. It includes:
+
+- Go, Python, JavaScript/TypeScript, shell, SQL, Lua/PHP, and Go module extraction
+- persistent per-worktree indexes with build, refresh, and rebuild commands
+- affected, callers, callees, references, symbol search, explain, path, and status queries
+- a local Unix-socket daemon and a thin stdio MCP server
+
+Lexical search, semantic search, document-structure links, and repository-local
+provider plugins are planned for later phases. See
+[docs/implementation-plan.md](docs/implementation-plan.md).
+
+## Install
+
+With Linux, Git, and Go 1.26.3 or newer installed:
+
+```sh
+git clone https://github.com/ayode-institute/puku.git
+cd puku
+./scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+`./scripts/install.sh --dry-run` previews the install, and
+`./scripts/install.sh --check` checks the installed binary. `PUKU_BIN_DIR`
+changes the destination.
+
+## Build and test
+
+```sh
+make check
+make race
+./scripts/build.sh
+```
+
+`make check` runs `gofmt`, `go vet ./...`, and `go test ./...`. The build
+produces `bin/puku` and `bin/LICENSE`. The runtime is standard-library-only.
+
+## Index lifecycle
+
+The target path defaults to the current directory. A path inside a git worktree
+resolves to that worktree's root.
+
+```sh
+puku index build   [path]   # create a new index; fails if one already exists
+puku index refresh [path]   # incrementally update an existing index
+puku index rebuild [path]   # delete the worktree index and build from scratch
+puku index status  [path]   # show metadata and staleness
+```
+
+All four accept `--json` and `--home DIR`.
+
+- `build` extracts every supported file and writes the graph.
+- `refresh` hashes the current file set, re-extracts only added or changed files,
+  drops removed files, and re-resolves the graph.
+- `rebuild` removes the worktree's index directory and performs a fresh build.
+- `status` reports existence, file/node/edge counts, build commit, current
+  commit, dirty state, and staleness.
+
+File discovery uses `git ls-files -co --exclude-standard` when available and
+falls back to a deterministic filesystem walk. Ignored/generated/vendor
+directories, binary files, and files larger than 4 MiB are skipped.
+
+## Query commands
+
+```sh
+puku query affected  <symbol> [--relation R ...] [--depth N]
+puku query callers   <symbol> [--depth N]
+puku query callees   <symbol> [--depth N]
+puku query references <symbol> [--depth N]
+puku query symbol    <query>  [--limit N]
+puku query explain   <symbol>
+puku query path      <from> <to>
+puku query status    [path]
+```
+
+Top-level aliases `puku affected`, `puku callers`, `puku callees`,
+`puku references`, `puku symbol`, `puku explain`, `puku path`, and `puku status`
+are also accepted.
+
+Query flags:
+
+- `--json` — emit structured JSON
+- `--home DIR` — cache home
+- `--root PATH` / `--worktree PATH` — target worktree
+- `--relation R` — relation filter, repeatable
+- `--depth N` — traversal depth
+- `--limit N` — maximum symbol matches
+
+`affected` performs a reverse traversal over dependency relations (calls,
+references, imports, embeddings/inheritance, and related relations) and
+defaults to depth 2. `callers`, `callees`, and `references` default to depth 1.
+For type/class seeds, `affected` also seeds member methods so callers of a
+method are reachable from the owner type.
+
+Symbol resolution accepts a node ID, exact label, bare callable name (with or
+without trailing `()`), file path, or unique substring. Ambiguous queries fail
+with candidate lists instead of guessing.
+
+Example output:
+
+```text
+Affected nodes for helper
+Relations: calls
+Depth: 1
+- Worker.Run [calls] lib/a.go:L7
+```
+
+## MCP server and daemon
+
+The daemon owns cached indexes and query execution. `puku mcp` is a thin stdio
+MCP server bound to one worktree; it forwards requests to the daemon and
+auto-starts a detached daemon when none is reachable.
+
+```sh
+puku daemon [--socket PATH] [--home DIR]
+puku mcp    [--worktree PATH] [--socket PATH] [--home DIR] [--no-autostart]
+```
+
+Default socket: `$PUKU_SOCKET`, otherwise `$XDG_RUNTIME_DIR/puku/puku.sock`,
+otherwise `$PUKU_HOME/puku.sock`. The socket and its directory are created with
+user-only permissions. A daemon log is written under the cache home when the
+MCP server starts the daemon.
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "puku": {
+      "command": "puku",
+      "args": ["mcp", "--worktree", "/path/to/repository"]
+    }
+  }
+}
+```
+
+MCP tools:
+
+| Tool | Purpose |
+|---|---|
+| `code_graph_affected` | Reverse dependency traversal from a symbol |
+| `code_graph_callers` | Reverse call traversal |
+| `code_graph_callees` | Forward call traversal |
+| `code_graph_references` | Reverse reference traversal |
+| `code_graph_symbol` | Ranked symbol search |
+| `code_graph_explain` | Node details and incident edges |
+| `code_graph_path` | Shortest undirected path between two nodes |
+| `code_graph_status` | Index presence and staleness |
+
+Every tool accepts an optional `worktree` argument to override the bound
+worktree for that call. Tool results are JSON text content carrying node and
+edge provenance (file, line, relation).
+
+## Storage and safety
+
+- Cache home: `$PUKU_HOME`, otherwise `$XDG_CACHE_HOME/puku`, otherwise
+  `~/.cache/puku`.
+- One index directory per canonical worktree, keyed by a hash of its root.
+- Index data is gzip-compressed JSON with a schema version and deterministic
+  node/edge ordering.
+- Writes are atomic (temporary file, sync, rename). A lock file serializes
+  build/refresh/rebuild operations for the same worktree.
+- The daemon reloads a cached index when the index file changes.
+- Puku never modifies indexed repositories and never reads repository
+  credentials.
+
+## Supported languages
+
+| Language | Extraction |
+|---|---|
+| Go | Packages, imports, functions, methods, types, constants/variables, calls, references, receiver/parameter types, tests |
+| Python | Classes, functions, methods, imports, calls |
+| JavaScript/TypeScript | Functions, classes, methods, arrow/function assignments, imports/require/dynamic import, calls |
+| Shell | Function definitions, source/dot imports, local function calls |
+| SQL | Procedures, functions, tables, views, triggers, calls, table references |
+| Lua/PHP | Function definitions and call scanning |
+| Go modules | Module declaration and `require` dependencies |
+
+Unsupported files are not indexed. Puku is a static indexer; dynamic dispatch
+through interfaces or reflection may appear only through references or may be
+absent.
+
+## Implementation plan
+
+See [docs/implementation-plan.md](docs/implementation-plan.md) for the Phase 1
+scope, architecture, data model, verification plan, and later phases.
+
+## License
+
+MIT; see [LICENSE](LICENSE). Source headers carry the ĀYŌDÈ notice and
+`SPDX-License-Identifier: MIT`. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[SECURITY.md](SECURITY.md).
+
+## About ĀYŌDÈ
+
+ĀYŌDÈ is a public benefit corporation dedicated to advancing youth through
+opportunities in digital education. As part of that public mission, we develop our
+internal tooling in the open and release it under the [MIT License](LICENSE), so
+that what we build for our own programs can be inspected, reused and improved by
+anyone.
+
+This project is one of the components we have chosen to release; our educational
+platform and client applications are proprietary. Learn more at
+[ayode.institute](https://ayode.institute).

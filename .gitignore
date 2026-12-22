@@ -1,0 +1,12 @@
+/bin/
+/.build/
+/.state/
+/dist/
+*.test
+coverage.out
+.env
+.env.*
+
+# Local artifacts are never published.
+.artifacts/
+.integration-*/

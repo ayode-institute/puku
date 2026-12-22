@@ -1,0 +1,197 @@
+// © 2024–2026 ĀYŌDÈ: Organization for the Advancement of Youth through Opportunities in Digital Education.
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the repository root.
+// https://ayode.institute
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/ayode-institute/puku/internal/index"
+)
+
+type cachedEngine struct {
+	engine  *index.Engine
+	modTime time.Time
+	size    int64
+}
+
+// Server is the daemon HTTP-over-Unix-socket query server.
+type Server struct {
+	home  string
+	mu    sync.Mutex
+	cache map[string]*cachedEngine
+}
+
+// NewServer creates a daemon server using home as its cache root.
+func NewServer(home string) *Server {
+	if home == "" {
+		home = index.Home()
+	}
+	return &Server{home: home, cache: map[string]*cachedEngine{}}
+}
+
+func (s *Server) engineFor(root string) (*index.Engine, error) {
+	resolved, err := index.ResolveRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	path := index.IndexPath(s.home, resolved)
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("%w for %s (run puku index build)", index.ErrNoIndex, resolved)
+		}
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.cache[resolved]; ok && c.modTime.Equal(info.ModTime()) && c.size == info.Size() {
+		return c.engine, nil
+	}
+	idx, err := index.LoadIndex(s.home, resolved)
+	if err != nil {
+		return nil, err
+	}
+	eng := index.NewEngine(idx)
+	s.cache[resolved] = &cachedEngine{engine: eng, modTime: info.ModTime(), size: info.Size()}
+	return eng, nil
+}
+
+func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req Request
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, Response{Error: err.Error(), Kind: "error"})
+		return
+	}
+	result, err := s.execute(req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, index.ErrAmbiguous) || errors.Is(err, index.ErrNotFound) || errors.Is(err, index.ErrNoIndex) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, Response{Error: err.Error(), Kind: ClassifyError(err)})
+		return
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, Response{Error: err.Error(), Kind: "error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, Response{Result: raw})
+}
+
+func (s *Server) execute(req Request) (any, error) {
+	if req.Op == "status" {
+		return index.Status(index.Options{Home: s.home, Root: req.Root})
+	}
+	eng, err := s.engineFor(req.Root)
+	if err != nil {
+		return nil, err
+	}
+	switch req.Op {
+	case "affected":
+		return eng.Affected(req.Symbol, req.Relations, req.Depth)
+	case "callers":
+		depth := req.Depth
+		if depth == 0 {
+			depth = 1
+		}
+		return eng.Callers(req.Symbol, depth)
+	case "callees":
+		depth := req.Depth
+		if depth == 0 {
+			depth = 1
+		}
+		return eng.Callees(req.Symbol, depth)
+	case "references":
+		depth := req.Depth
+		if depth == 0 {
+			depth = 1
+		}
+		return eng.References(req.Symbol, depth)
+	case "symbol":
+		return eng.FindSymbol(req.Symbol, req.Limit), nil
+	case "explain":
+		return eng.Explain(req.Symbol)
+	case "path":
+		return eng.Path(req.From, req.To)
+	default:
+		return nil, fmt.Errorf("unknown op %q", req.Op)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "puku-daemon"})
+	})
+	mux.HandleFunc("/v1/query", s.handleQuery)
+	return mux
+}
+
+// Serve listens on socket until ctx is cancelled.
+func (s *Server) Serve(ctx context.Context, socket string) error {
+	if socket == "" {
+		socket = DefaultSocket(s.home)
+	}
+	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
+		return err
+	}
+	if c, err := NewClient(socket); err == nil {
+		if c.Health(ctx) == nil {
+			return fmt.Errorf("daemon already listening on %s", socket)
+		}
+	}
+	_ = os.Remove(socket)
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(socket, 0o600); err != nil {
+		ln.Close()
+		return err
+	}
+	defer func() {
+		ln.Close()
+		os.Remove(socket)
+	}()
+	httpServer := &http.Server{Handler: s.handler()}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- httpServer.Serve(ln)
+	}()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+		return nil
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
