@@ -191,12 +191,22 @@ Implemented in the current tree:
   version 3 with code chunks and embeddings); older indexes report that rebuild
   is required.
 
-Remaining for Phase 2:
+Provider framework (implemented):
 
-- Define a versioned repository-local provider manifest and subprocess protocol
-  so repository-specific deterministic tools can register namespaced MCP tools.
-- Add provider result caching keyed by worktree commit, config hash, and
-  provider version, with graceful failure isolation.
+- Versioned repository-local provider manifest in `.puku.json` under
+  `providers`: `id`, `protocol`, `transport: mcp-http`, `command` with `{addr}`
+  substitution or static `url`, optional `working_directory`, optional `tools`
+  allowlist.
+- Subprocess lifecycle management with user-only provider logs, initialization
+  handshake, MCP HTTP client, and cleanup on manager/server close.
+- Exposed tool namespacing as `provider.<id>.<tool>` in MCP `tools/list`, MCP
+  `tools/call`, CLI `provider list|status|call`, and daemon
+  `provider_tools`/`provider_call` operations.
+- Per-provider failure isolation: a bad provider reports an error status and
+  does not disable built-in tools or healthy providers.
+- In-memory daemon result cache keyed by worktree HEAD commit, `.puku.json` hash,
+  provider specification, tool, canonical arguments, and executable size/mtime;
+  dirty worktrees bypass the cache.
 
 ## Phase 3 — semantic and hybrid retrieval (implemented)
 

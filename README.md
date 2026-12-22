@@ -53,10 +53,9 @@ The current implementation includes:
   and document-structure links/outlines
 - curated docs and code chunks with local embeddings, vector similarity search,
   hybrid rank fusion, and local reranking
+- repository-local MCP providers with namespaced tools, failure isolation, and
+  commit/config-keyed result caching
 - a local Unix-socket daemon and a thin stdio MCP server
-
-Repository-local provider plugins remain planned for a later phase. See
-[docs/implementation-plan.md](docs/implementation-plan.md).
 
 ## Install
 
@@ -233,6 +232,63 @@ array. Changing the embedding model or dimension requires
 `puku index refresh` or `puku index rebuild`; unchanged chunk vectors are reused
 by content hash during refresh.
 
+## Repository-local MCP providers
+
+Repositories can expose additional deterministic tools through their own MCP
+server without adding code to Puku. Declare providers under `providers` in the
+same `.puku.json`:
+
+```json
+{
+  "curated_paths": ["docs/", "src/"],
+  "providers": [
+    {
+      "id": "example",
+      "protocol": 1,
+      "transport": "mcp-http",
+      "working_directory": "tools/example",
+      "command": ["./provider", "--mcp", "--listen", "{addr}"],
+      "tools": ["compute_summary", "list_items"]
+    }
+  ]
+}
+```
+
+Provider rules:
+
+- `id` matches `[A-Za-z0-9_-]+` and is unique.
+- `protocol` is `1` when present.
+- `transport` is `mcp-http` (the default).
+- `command` is started with the worktree as its working context; relative
+  executables resolve against the parent directory of `working_directory`, and
+  `{addr}` is replaced with a free loopback `127.0.0.1:<port>` address.
+- `working_directory` is relative to the worktree root (or absolute).
+- `url` can point to an already-running MCP HTTP endpoint instead of launching a
+  command; `/mcp` is expected at that URL.
+- `tools` is an optional allowlist of provider tool names.
+
+Each exposed tool is namespaced as `provider.<id>.<tool>` and appears in the MCP
+`tools/list` result alongside Puku's built-in tools. Provider results are passed
+through as MCP tool results, including `content`, `structuredContent`, and
+`isError`. A failing provider is reported by `provider_status` and does not
+prevent built-in tools or other providers from working.
+
+Provider calls are cached in daemon memory for clean worktrees using a key over
+the git HEAD commit, `.puku.json` content hash, provider specification, tool
+name, canonical arguments, and provider executable size/mtime. Dirty worktrees
+bypass the cache. Index config changes are detected on the next daemon request.
+
+CLI commands:
+
+```sh
+puku provider list [path] --json
+puku provider status [path] --json
+puku provider call <provider>.<tool> '<json-arguments>' --worktree PATH
+```
+
+The daemon API also exposes `provider_tools` and `provider_call` operations, and
+the MCP server exposes a `provider_status` tool for readiness/diagnostics.
+
 ## MCP server and daemon
 
 The daemon owns cached indexes and query execution. `puku mcp` is a thin stdio
@@ -280,6 +336,8 @@ MCP tools:
 | `docs_related` | Linked documents in either direction |
 | `search_semantic` | Local embedding similarity over curated chunks |
 | `search_hybrid` | Lexical + semantic fusion with local reranking |
+| `provider_status` | Repository-local provider readiness and errors |
+| `provider.<id>.<tool>` | Dynamically exposed provider tools from `.puku.json` |
 
 Every tool accepts an optional `worktree` argument to override the bound
 worktree for that call. Tool results are JSON text content carrying node and
@@ -290,6 +348,7 @@ edge provenance (file, line, relation).
 - Cache home: `$PUKU_HOME`, otherwise `$XDG_CACHE_HOME/puku`, otherwise
   `~/.cache/puku`.
 - One index directory per canonical worktree, keyed by a hash of its root.
+- Provider logs: `<cache-home>/providers/provider-<id>.log`.
 - Index data is gzip-compressed JSON with a schema version (currently 3) and
   deterministic node/edge ordering. It stores code-graph nodes/edges, document
   and code chunks, headings, document-link edges, curation config, and embedding

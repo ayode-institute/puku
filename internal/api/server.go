@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ayode-institute/puku/internal/index"
+	"github.com/ayode-institute/puku/internal/provider"
 )
 
 type cachedEngine struct {
@@ -27,11 +28,21 @@ type cachedEngine struct {
 	size    int64
 }
 
+type cachedProviderManager struct {
+	manager *provider.Manager
+	modTime time.Time
+	size    int64
+	exists  bool
+}
+
 // Server is the daemon HTTP-over-Unix-socket query server.
 type Server struct {
 	home  string
 	mu    sync.Mutex
 	cache map[string]*cachedEngine
+
+	provMu    sync.Mutex
+	providers map[string]*cachedProviderManager
 }
 
 // NewServer creates a daemon server using home as its cache root.
@@ -39,7 +50,49 @@ func NewServer(home string) *Server {
 	if home == "" {
 		home = index.Home()
 	}
-	return &Server{home: home, cache: map[string]*cachedEngine{}}
+	return &Server{home: home, cache: map[string]*cachedEngine{}, providers: map[string]*cachedProviderManager{}}
+}
+
+func (s *Server) providerManagerFor(root string) (*provider.Manager, error) {
+	resolved, err := index.ResolveRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	cfgPath := filepath.Join(resolved, ".puku.json")
+	var mod time.Time
+	var size int64
+	exists := false
+	if info, err := os.Stat(cfgPath); err == nil {
+		mod, size, exists = info.ModTime(), info.Size(), true
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	s.provMu.Lock()
+	defer s.provMu.Unlock()
+	if c, ok := s.providers[resolved]; ok && c.exists == exists && c.modTime.Equal(mod) && c.size == size {
+		return c.manager, nil
+	}
+	if c, ok := s.providers[resolved]; ok && c.manager != nil {
+		_ = c.manager.Close()
+	}
+	mgr, err := provider.NewManager(resolved, s.home)
+	if err != nil {
+		delete(s.providers, resolved)
+		return nil, err
+	}
+	s.providers[resolved] = &cachedProviderManager{manager: mgr, modTime: mod, size: size, exists: exists}
+	return mgr, nil
+}
+
+func (s *Server) closeProviders() {
+	s.provMu.Lock()
+	defer s.provMu.Unlock()
+	for root, c := range s.providers {
+		if c.manager != nil {
+			_ = c.manager.Close()
+		}
+		delete(s.providers, root)
+	}
 }
 
 func (s *Server) engineFor(root string) (*index.Engine, error) {
@@ -99,6 +152,30 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 func (s *Server) execute(req Request) (any, error) {
 	if req.Op == "status" {
 		return index.Status(index.Options{Home: s.home, Root: req.Root})
+	}
+	if req.Op == "provider_tools" {
+		mgr, err := s.providerManagerFor(req.Root)
+		if err != nil {
+			return nil, err
+		}
+		tools, statuses, err := mgr.Tools(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		if tools == nil {
+			tools = []provider.ToolDef{}
+		}
+		if statuses == nil {
+			statuses = []provider.Status{}
+		}
+		return map[string]any{"tools": tools, "providers": statuses}, nil
+	}
+	if req.Op == "provider_call" {
+		mgr, err := s.providerManagerFor(req.Root)
+		if err != nil {
+			return nil, err
+		}
+		return mgr.Call(context.Background(), req.ProviderTool, req.Arguments)
 	}
 	eng, err := s.engineFor(req.Root)
 	if err != nil {
@@ -198,6 +275,7 @@ func (s *Server) Serve(ctx context.Context, socket string) error {
 		return err
 	}
 	defer func() {
+		s.closeProviders()
 		ln.Close()
 		os.Remove(socket)
 	}()

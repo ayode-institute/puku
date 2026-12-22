@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/ayode-institute/puku/internal/api"
+	"github.com/ayode-institute/puku/internal/provider"
 )
 
 // Querier is the daemon-facing query interface.
@@ -118,7 +119,27 @@ func (s *Server) handleLine(ctx context.Context, line []byte) {
 	case "ping":
 		resp.Result = map[string]any{}
 	case "tools/list":
-		resp.Result = map[string]any{"tools": toolDefinitions()}
+		defs := toolDefinitions()
+		if raw, err := s.q.Do(ctx, api.Request{Op: "provider_tools", Root: s.defaultRoot}); err == nil {
+			var parsed struct {
+				Tools []map[string]any `json:"tools"`
+			}
+			if json.Unmarshal(raw, &parsed) == nil {
+				seen := map[string]bool{}
+				for _, d := range defs {
+					if name, ok := d["name"].(string); ok {
+						seen[name] = true
+					}
+				}
+				for _, d := range parsed.Tools {
+					if name, ok := d["name"].(string); ok && !seen[name] {
+						seen[name] = true
+						defs = append(defs, d)
+					}
+				}
+			}
+		}
+		resp.Result = map[string]any{"tools": defs}
 	case "tools/call":
 		result, rpcErr := s.handleToolCall(ctx, req.Params)
 		if rpcErr != nil {
@@ -183,6 +204,25 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, 
 			}
 		}
 	}
+	if strings.HasPrefix(params.Name, provider.ProviderToolPrefix) {
+		req.Op = "provider_call"
+		req.ProviderTool = params.Name
+		req.Arguments = params.Arguments
+		result, err := s.q.Do(ctx, req)
+		if err != nil {
+			return providerErrorResult(err), nil
+		}
+		var obj map[string]any
+		if json.Unmarshal(result, &obj) == nil {
+			if _, ok := obj["content"]; ok {
+				return obj, nil
+			}
+		}
+		return map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": string(result)}},
+			"isError": false,
+		}, nil
+	}
 	switch params.Name {
 	case "code_graph_affected":
 		req.Op, req.Symbol, req.Relations, req.Depth = "affected", str("symbol"), rels, intVal("depth")
@@ -215,26 +255,32 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, 
 	case "search_hybrid":
 		req.Op, req.Query, req.PathPrefix, req.Limit = "hybrid", str("query"), str("path_prefix"), intVal("limit")
 		req.CandidateLimit, req.IncludeUncurated, req.NoRerank = intVal("candidate_limit"), boolVal("include_uncurated"), boolVal("no_rerank")
+	case "provider_status":
+		req.Op = "provider_tools"
 	default:
 		return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
 	}
 	result, err := s.q.Do(ctx, req)
 	if err != nil {
-		var remote *api.RemoteError
-		kind := "error"
-		if errors.As(err, &remote) {
-			kind = remote.Kind
-		}
-		payload, _ := json.Marshal(map[string]any{"error": err.Error(), "kind": kind})
-		return map[string]any{
-			"content": []any{map[string]any{"type": "text", "text": string(payload)}},
-			"isError": true,
-		}, nil
+		return providerErrorResult(err), nil
 	}
 	return map[string]any{
 		"content": []any{map[string]any{"type": "text", "text": string(result)}},
 		"isError": false,
 	}, nil
+}
+
+func providerErrorResult(err error) map[string]any {
+	var remote *api.RemoteError
+	kind := "error"
+	if errors.As(err, &remote) {
+		kind = remote.Kind
+	}
+	payload, _ := json.Marshal(map[string]any{"error": err.Error(), "kind": kind})
+	return map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": string(payload)}},
+		"isError": true,
+	}
 }
 
 func toolDefinitions() []map[string]any {
@@ -442,6 +488,17 @@ func toolDefinitions() []map[string]any {
 					"worktree":          worktree,
 				},
 				"required":             []string{"query"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "provider_status",
+			"description": "List repository-local provider tools and per-provider readiness or error status.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"worktree": worktree,
+				},
 				"additionalProperties": false,
 			},
 		},

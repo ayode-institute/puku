@@ -10,6 +10,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -156,4 +158,101 @@ func shortTempDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	return dir
+}
+
+func TestDaemonProviderIntegration(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id,omitempty"`
+			Method  string          `json:"method"`
+			Params  json.RawMessage `json:"params,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if req.Method == "notifications/initialized" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("MCP-Protocol-Version", "2025-06-18")
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		result := any(map[string]any{})
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2025-06-18"}
+		case "tools/list":
+			result = map[string]any{"tools": []map[string]any{{"name": "echo", "description": "Echo"}}}
+		case "tools/call":
+			result = map[string]any{"content": []map[string]any{{"type": "text", "text": "provider-ok"}}, "isError": false}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	})
+	providerSrv := httptest.NewServer(mux)
+	defer providerSrv.Close()
+	root := t.TempDir()
+	cfg := `{"providers":[{"id":"demo","transport":"mcp-http","url":"` + providerSrv.URL + `/mcp"}]}`
+	if err := os.WriteFile(filepath.Join(root, ".puku.json"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	socket := filepath.Join(shortTempDir(t), "puku-provider.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(home)
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ctx, socket) }()
+	client, err := NewClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := client.Health(ctx); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon did not start: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	raw, err := client.Do(ctx, Request{Op: "provider_tools", Root: root})
+	if err != nil {
+		t.Fatalf("provider_tools: %v", err)
+	}
+	var tools struct {
+		Tools     []map[string]any `json:"tools"`
+		Providers []map[string]any `json:"providers"`
+	}
+	if err := json.Unmarshal(raw, &tools); err != nil {
+		t.Fatal(err)
+	}
+	if len(tools.Tools) != 1 || tools.Tools[0]["name"] != "provider.demo.echo" {
+		t.Fatalf("provider tools = %+v", tools)
+	}
+	if len(tools.Providers) != 1 || tools.Providers[0]["state"] != "ready" {
+		t.Fatalf("providers = %+v", tools.Providers)
+	}
+	raw, err = client.Do(ctx, Request{Op: "provider_call", Root: root, ProviderTool: "provider.demo.echo", Arguments: json.RawMessage(`{"text":"hi"}`)})
+	if err != nil {
+		t.Fatalf("provider_call: %v", err)
+	}
+	if string(raw) == "" || !json.Valid(raw) {
+		t.Fatalf("provider_call result = %s", raw)
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("daemon shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
 }

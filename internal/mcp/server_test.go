@@ -31,6 +31,11 @@ func (f *fakeQuerier) Do(ctx context.Context, req api.Request) (json.RawMessage,
 
 func runMCP(t *testing.T, q Querier, input string) []map[string]any {
 	t.Helper()
+	return runMCPWith(t, q, input)
+}
+
+func runMCPWith(t *testing.T, q Querier, input string) []map[string]any {
+	t.Helper()
 	srv := NewServer(q, "/tmp/default-root", "test-version")
 	var out bytes.Buffer
 	if err := srv.Serve(context.Background(), strings.NewReader(input), &out); err != nil {
@@ -67,8 +72,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 		t.Fatalf("serverInfo = %+v", info)
 	}
 	tools := resps[1]["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 14 {
-		t.Fatalf("tools = %d, want 14", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("tools = %d, want 15", len(tools))
 	}
 }
 
@@ -173,5 +178,51 @@ func TestSemanticAndHybridToolCalls(t *testing.T) {
 	}
 	if q.last.Op != "hybrid" || q.last.Limit != 4 || q.last.CandidateLimit != 12 || !q.last.NoRerank {
 		t.Fatalf("hybrid request = %+v", q.last)
+	}
+}
+
+type providerQuerier struct {
+	last api.Request
+}
+
+func (p *providerQuerier) Do(ctx context.Context, req api.Request) (json.RawMessage, error) {
+	p.last = req
+	switch req.Op {
+	case "provider_tools":
+		return json.RawMessage(`{"tools":[{"name":"provider.demo.echo","description":"Echo","inputSchema":{"type":"object"}}],"providers":[{"id":"demo","state":"ready"}]}`), nil
+	case "provider_call":
+		return json.RawMessage(`{"content":[{"type":"text","text":"provider-ok"}],"isError":false}`), nil
+	default:
+		return json.RawMessage(`{"ok":true}`), nil
+	}
+}
+
+func TestProviderToolsListAndCall(t *testing.T) {
+	q := &providerQuerier{}
+	resps := runMCPWith(t, q, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"+
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"provider.demo.echo","arguments":{"text":"hi"}}}`+"\n")
+	if len(resps) != 2 {
+		t.Fatalf("responses = %d, want 2", len(resps))
+	}
+	tools := resps[0]["result"].(map[string]any)["tools"].([]any)
+	found := false
+	for _, raw := range tools {
+		m := raw.(map[string]any)
+		if m["name"] == "provider.demo.echo" {
+			found = true
+		}
+	}
+	if !found || len(tools) != 16 {
+		t.Fatalf("tools = %d provider found=%v", len(tools), found)
+	}
+	if q.last.Op != "provider_call" || q.last.ProviderTool != "provider.demo.echo" {
+		t.Fatalf("provider call request = %+v", q.last)
+	}
+	result := resps[1]["result"].(map[string]any)
+	if result["isError"] != false {
+		t.Fatalf("provider result = %+v", result)
+	}
+	if content := result["content"].([]any)[0].(map[string]any); content["text"] != "provider-ok" {
+		t.Fatalf("content = %+v", content)
 	}
 }

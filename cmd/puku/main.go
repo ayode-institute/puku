@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/ayode-institute/puku/internal/api"
 	"github.com/ayode-institute/puku/internal/index"
 	"github.com/ayode-institute/puku/internal/mcp"
+	"github.com/ayode-institute/puku/internal/provider"
 )
 
 const version = "0.1.0"
@@ -61,6 +63,8 @@ func run(args []string) error {
 			return errors.New("docs requires a subcommand: structure or related")
 		}
 		return runQuery(append([]string{args[1]}, args[2:]...))
+	case "provider":
+		return runProvider(args[1:])
 	case "daemon":
 		return runDaemon(args[1:])
 	case "mcp":
@@ -95,6 +99,9 @@ Commands:
   query hybrid <query>     Lexical + semantic fusion with local reranking
   docs structure <path>    Alias for query structure
   docs related <path>      Alias for query related
+  provider list [path]     List repository-local provider tools
+  provider status [path]   Show provider readiness and errors
+  provider call <tool> [json-args] [path]
   daemon                   Run the local query daemon
   mcp                      Run the stdio MCP server
   version                  Print version information
@@ -628,6 +635,94 @@ func writeJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func runProvider(args []string) error {
+	if len(args) == 0 {
+		return errors.New("provider requires a subcommand: list, status, or call")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("provider "+sub, flag.ContinueOnError)
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	home := fs.String("home", "", "cache home")
+	rootFlag := fs.String("root", "", "repository/worktree root")
+	worktreeFlag := fs.String("worktree", "", "repository/worktree root")
+	argsFlag := fs.String("arguments", "", "JSON arguments for provider call")
+	pos, err := parseInterspersed(fs, args[1:])
+	if err != nil {
+		return err
+	}
+	root := "."
+	if *rootFlag != "" {
+		root = *rootFlag
+	} else if *worktreeFlag != "" {
+		root = *worktreeFlag
+	} else if sub != "call" && len(pos) > 0 {
+		root = pos[0]
+	}
+	mgr, err := provider.NewManager(root, *home)
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	ctx := context.Background()
+	switch sub {
+	case "list", "status":
+		tools, statuses, err := mgr.Tools(ctx)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(map[string]any{"tools": tools, "providers": statuses})
+		}
+		if len(statuses) == 0 {
+			fmt.Println("No providers configured (.puku.json providers is empty).")
+			return nil
+		}
+		fmt.Println("Providers:")
+		for _, st := range statuses {
+			fmt.Printf("- %s [%s] state=%s", st.ID, st.Transport, st.State)
+			if st.Error != "" {
+				fmt.Printf(" error=%s", st.Error)
+			}
+			fmt.Println()
+		}
+		if sub == "list" {
+			if len(tools) == 0 {
+				fmt.Println("Tools: none")
+			} else {
+				fmt.Println("Tools:")
+				for _, t := range tools {
+					fmt.Printf("- %s: %s\n", t.Name, t.Description)
+				}
+			}
+		}
+		return nil
+	case "call":
+		if len(pos) == 0 {
+			return errors.New("provider call requires a tool name")
+		}
+		argsJSON := *argsFlag
+		if len(pos) > 1 {
+			argsJSON = pos[1]
+		}
+		if argsJSON == "" {
+			argsJSON = "{}"
+		}
+		raw, err := mgr.Call(ctx, pos[0], json.RawMessage(argsJSON))
+		if err != nil {
+			return err
+		}
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, raw, "", "  "); err == nil {
+			fmt.Println(pretty.String())
+		} else {
+			fmt.Println(string(raw))
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown provider subcommand %q", sub)
+	}
 }
 
 func runDaemon(args []string) error {
