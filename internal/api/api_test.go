@@ -110,6 +110,22 @@ func TestDaemonQueryAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("related: %v", err)
 	}
+	raw, err = client.Do(ctx, Request{Op: "semantic", Root: root, Query: "Documentation"})
+	if err != nil {
+		t.Fatalf("semantic: %v", err)
+	}
+	var sem index.SemanticResult
+	if err := json.Unmarshal(raw, &sem); err != nil || len(sem.Hits) == 0 {
+		t.Fatalf("semantic result = %+v err=%v", sem, err)
+	}
+	raw, err = client.Do(ctx, Request{Op: "hybrid", Root: root, Query: "Documentation"})
+	if err != nil {
+		t.Fatalf("hybrid: %v", err)
+	}
+	var hyb index.HybridResult
+	if err := json.Unmarshal(raw, &hyb); err != nil || len(hyb.Hits) == 0 {
+		t.Fatalf("hybrid result = %+v err=%v", hyb, err)
+	}
 	// Missing index returns a classified error.
 	other := t.TempDir()
 	_, err = client.Do(ctx, Request{Op: "status", Root: other})

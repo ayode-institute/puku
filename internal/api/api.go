@@ -19,18 +19,21 @@ import (
 
 // Request is one daemon query request.
 type Request struct {
-	Op            string   `json:"op"`
-	Root          string   `json:"root,omitempty"`
-	Symbol        string   `json:"symbol,omitempty"`
-	From          string   `json:"from,omitempty"`
-	To            string   `json:"to,omitempty"`
-	Relations     []string `json:"relations,omitempty"`
-	Depth         int      `json:"depth,omitempty"`
-	Limit         int      `json:"limit,omitempty"`
-	Query         string   `json:"query,omitempty"`
-	PathPrefix    string   `json:"path_prefix,omitempty"`
-	CaseSensitive bool     `json:"case_sensitive,omitempty"`
-	All           bool     `json:"all,omitempty"`
+	Op               string   `json:"op"`
+	Root             string   `json:"root,omitempty"`
+	Symbol           string   `json:"symbol,omitempty"`
+	From             string   `json:"from,omitempty"`
+	To               string   `json:"to,omitempty"`
+	Relations        []string `json:"relations,omitempty"`
+	Depth            int      `json:"depth,omitempty"`
+	Limit            int      `json:"limit,omitempty"`
+	Query            string   `json:"query,omitempty"`
+	PathPrefix       string   `json:"path_prefix,omitempty"`
+	CaseSensitive    bool     `json:"case_sensitive,omitempty"`
+	All              bool     `json:"all,omitempty"`
+	CandidateLimit   int      `json:"candidate_limit,omitempty"`
+	IncludeUncurated bool     `json:"include_uncurated,omitempty"`
+	NoRerank         bool     `json:"no_rerank,omitempty"`
 }
 
 // Response is the daemon query response.

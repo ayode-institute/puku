@@ -225,30 +225,38 @@ func extractFile(rel string, src []byte) (Extraction, error) {
 	if !ok {
 		return Extraction{}, fmt.Errorf("unsupported language for %s", rel)
 	}
+	var ex Extraction
+	var err error
 	switch lang {
 	case "go":
-		return extractGo(rel, src)
+		ex, err = extractGo(rel, src)
 	case "python":
-		return extractPython(rel, src), nil
+		ex = extractPython(rel, src)
 	case "javascript", "typescript":
-		ex := extractJS(rel, src)
+		ex = extractJS(rel, src)
 		ex.Language = lang
-		return ex, nil
 	case "shell":
-		return extractShell(rel, src), nil
+		ex = extractShell(rel, src)
 	case "sql":
-		return extractSQL(rel, src), nil
+		ex = extractSQL(rel, src)
 	case "gomod":
-		return extractGoMod(rel, src), nil
+		ex = extractGoMod(rel, src)
 	case "lua", "php":
-		return extractGeneric(rel, src, lang), nil
+		ex = extractGeneric(rel, src, lang)
 	case "markdown":
-		return extractMarkdown(rel, src), nil
+		ex = extractMarkdown(rel, src)
 	case "text":
-		return extractText(rel, src), nil
+		ex = extractText(rel, src)
 	default:
-		return Extraction{Language: lang}, nil
+		ex = Extraction{Language: lang}
 	}
+	if err != nil {
+		return ex, err
+	}
+	if lang != "markdown" && lang != "text" && lang != "gomod" {
+		ex.CodeChunks = buildCodeChunks(rel, src, &ex)
+	}
+	return ex, nil
 }
 
 func hashBytes(b []byte) string {

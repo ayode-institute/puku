@@ -8,6 +8,7 @@ package index
 
 import (
 	"math"
+	"path"
 	"sort"
 	"strings"
 	"unicode"
@@ -18,8 +19,14 @@ func (e *Engine) buildSearchIndex() {
 	e.postings = map[string][]chunkPosting{}
 	e.chunkLower = make([]string, len(e.chunks))
 	e.docLen = make([]int, len(e.chunks))
+	e.chunkVectors = make([][]float32, len(e.chunks))
+	e.chunkByID = make(map[string]int, len(e.chunks))
 	total := 0
 	for i, ch := range e.chunks {
+		e.chunkByID[ch.ID] = i
+		if e.idx.Vectors != nil {
+			e.chunkVectors[i] = e.idx.Vectors[chunkTextHash(ch.Text)]
+		}
 		e.chunkLower[i] = strings.ToLower(ch.Text)
 		terms := tokenize(ch.Text)
 		e.docLen[i] = len(terms)
@@ -107,6 +114,9 @@ func (e *Engine) SearchLexical(query string, opts LexicalOptions) LexicalResult 
 			if !matchPath(e.chunks[p.index].Path, opts.PathPrefix) {
 				continue
 			}
+			if opts.CuratedOnly && !opts.IncludeUncurated && !e.isCurated(e.chunks[p.index]) {
+				continue
+			}
 			dl := float64(e.docLen[p.index])
 			avg := e.avgDocLen
 			if avg == 0 {
@@ -146,7 +156,8 @@ func (e *Engine) SearchLexical(query string, opts LexicalOptions) LexicalResult 
 	for _, s := range all {
 		ch := e.chunks[s.index]
 		res.Hits = append(res.Hits, LexicalHit{
-			Path: ch.Path, Heading: ch.Heading, HeadingPath: ch.HeadingPath,
+			Path: ch.Path, Kind: ch.Kind, Language: ch.Language, Symbol: ch.Symbol,
+			Heading: ch.Heading, HeadingPath: ch.HeadingPath,
 			LineStart: ch.LineStart, LineEnd: ch.LineEnd, Score: s.score,
 			Snippet: makeSnippet(ch.Text, terms), ChunkID: ch.ID,
 		})
@@ -195,7 +206,8 @@ func (e *Engine) SearchExact(query string, opts ExactOptions) ExactResult {
 					match = ch.Text[abs : abs+len(needle)]
 				}
 				res.Hits = append(res.Hits, ExactHit{
-					Path: ch.Path, Heading: ch.Heading, HeadingPath: ch.HeadingPath,
+					Path: ch.Path, Kind: ch.Kind, Language: ch.Language, Symbol: ch.Symbol,
+					Heading: ch.Heading, HeadingPath: ch.HeadingPath,
 					Line: line, Column: col, Match: match, Snippet: exactSnippet(ch.Text, abs, len(needle)),
 					ChunkID: ch.ID,
 				})
@@ -351,4 +363,47 @@ func (e *Engine) Related(query string, depth int) (NeighborResult, error) {
 		query = "file:" + node.File
 	}
 	return e.Traverse(query, []string{"links"}, depth, "both")
+}
+
+func matchPattern(pattern, p string) bool {
+	pattern = strings.TrimSpace(strings.TrimPrefix(pattern, "./"))
+	p = strings.TrimPrefix(p, "./")
+	if pattern == "" {
+		return false
+	}
+	if strings.HasSuffix(pattern, "/**") {
+		base := strings.TrimSuffix(pattern, "/**")
+		return p == base || strings.HasPrefix(p, base+"/")
+	}
+	if strings.HasSuffix(pattern, "/") {
+		base := strings.TrimSuffix(pattern, "/")
+		return p == base || strings.HasPrefix(p, base+"/")
+	}
+	if !strings.ContainsAny(pattern, "*?[") {
+		return p == pattern || strings.HasPrefix(p, pattern+"/")
+	}
+	if strings.HasPrefix(pattern, "**/") {
+		rest := strings.TrimPrefix(pattern, "**/")
+		return matchPattern(rest, p) || strings.Contains(p, "/"+rest)
+	}
+	ok, _ := path.Match(pattern, p)
+	return ok
+}
+
+func (e *Engine) isCurated(ch DocChunk) bool {
+	cfg := e.idx.Config
+	for _, p := range cfg.ExcludePaths {
+		if matchPattern(p, ch.Path) {
+			return false
+		}
+	}
+	if len(cfg.CuratedPaths) == 0 {
+		return true
+	}
+	for _, p := range cfg.CuratedPaths {
+		if matchPattern(p, ch.Path) {
+			return true
+		}
+	}
+	return false
 }

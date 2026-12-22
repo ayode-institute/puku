@@ -94,10 +94,10 @@ func extractMarkdown(rel string, src []byte) Extraction {
 		firstHeadingLine = ex.Doc.Headings[0].Line
 	}
 	if firstHeadingLine == 0 {
-		appendDocChunks(rel, "", nil, 1, lines, &ex.Doc.Chunks)
+		appendChunkLines(rel, "doc", ex.Language, "", "", nil, 1, lines, &ex.Doc.Chunks)
 	} else {
 		if firstHeadingLine > 1 {
-			appendDocChunks(rel, "", nil, 1, lines[:firstHeadingLine-1], &ex.Doc.Chunks)
+			appendChunkLines(rel, "doc", ex.Language, "", "", nil, 1, lines[:firstHeadingLine-1], &ex.Doc.Chunks)
 		}
 		for i, h := range ex.Doc.Headings {
 			start := h.Line
@@ -108,7 +108,7 @@ func extractMarkdown(rel string, src []byte) Extraction {
 			if end < start {
 				end = start
 			}
-			appendDocChunks(rel, h.Title, h.Path, start, lines[start-1:end], &ex.Doc.Chunks)
+			appendChunkLines(rel, "doc", ex.Language, "", h.Title, h.Path, start, lines[start-1:end], &ex.Doc.Chunks)
 		}
 	}
 	return ex
@@ -117,11 +117,11 @@ func extractMarkdown(rel string, src []byte) Extraction {
 func extractText(rel string, src []byte) Extraction {
 	ex := Extraction{Language: "text", Doc: &DocInfo{}}
 	lines := strings.Split(string(src), "\n")
-	appendDocChunks(rel, "", nil, 1, lines, &ex.Doc.Chunks)
+	appendChunkLines(rel, "doc", ex.Language, "", "", nil, 1, lines, &ex.Doc.Chunks)
 	return ex
 }
 
-func appendDocChunks(rel, heading string, headingPath []string, startLine int, lines []string, out *[]DocChunk) {
+func appendChunkLines(rel, kind, language, symbol, heading string, headingPath []string, startLine int, lines []string, out *[]DocChunk) {
 	if len(lines) == 0 {
 		return
 	}
@@ -147,6 +147,9 @@ func appendDocChunks(rel, heading string, headingPath []string, startLine int, l
 		*out = append(*out, DocChunk{
 			ID:          fmt.Sprintf("%s#L%d-L%d", rel, lineStart, lineEnd),
 			Path:        rel,
+			Kind:        kind,
+			Language:    language,
+			Symbol:      symbol,
 			Heading:     heading,
 			HeadingPath: append([]string(nil), headingPath...),
 			LineStart:   lineStart,

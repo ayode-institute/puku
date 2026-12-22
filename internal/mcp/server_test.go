@@ -67,8 +67,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 		t.Fatalf("serverInfo = %+v", info)
 	}
 	tools := resps[1]["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 12 {
-		t.Fatalf("tools = %d, want 12", len(tools))
+	if len(tools) != 14 {
+		t.Fatalf("tools = %d, want 14", len(tools))
 	}
 }
 
@@ -153,5 +153,25 @@ func TestDocAndSearchToolCalls(t *testing.T) {
 	_ = runMCP(t, q, cases[3].line+"\n")
 	if q.last.Symbol != "docs/guide.md" || q.last.Depth != 2 {
 		t.Fatalf("related request = %+v", q.last)
+	}
+}
+
+func TestSemanticAndHybridToolCalls(t *testing.T) {
+	q := &fakeQuerier{}
+	line := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_semantic","arguments":{"query":"widget","path_prefix":"docs","limit":3,"include_uncurated":true}}}` + "\n"
+	resps := runMCP(t, q, line)
+	if len(resps) != 1 {
+		t.Fatalf("responses = %d", len(resps))
+	}
+	if q.last.Op != "semantic" || q.last.Query != "widget" || q.last.PathPrefix != "docs" || q.last.Limit != 3 || !q.last.IncludeUncurated {
+		t.Fatalf("semantic request = %+v", q.last)
+	}
+	line = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_hybrid","arguments":{"query":"widget","limit":4,"candidate_limit":12,"no_rerank":true}}}` + "\n"
+	resps = runMCP(t, q, line)
+	if len(resps) != 1 {
+		t.Fatalf("responses = %d", len(resps))
+	}
+	if q.last.Op != "hybrid" || q.last.Limit != 4 || q.last.CandidateLimit != 12 || !q.last.NoRerank {
+		t.Fatalf("hybrid request = %+v", q.last)
 	}
 }

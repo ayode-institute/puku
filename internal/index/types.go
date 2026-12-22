@@ -14,7 +14,7 @@ import (
 	"github.com/ayode-institute/puku/internal/graph"
 )
 
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 var (
 	ErrIndexExists = errors.New("index already exists")
@@ -80,11 +80,20 @@ type DocLink struct {
 type DocChunk struct {
 	ID          string   `json:"id"`
 	Path        string   `json:"path"`
+	Kind        string   `json:"kind,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Symbol      string   `json:"symbol,omitempty"`
 	Heading     string   `json:"heading,omitempty"`
 	HeadingPath []string `json:"heading_path,omitempty"`
 	LineStart   int      `json:"line_start"`
 	LineEnd     int      `json:"line_end"`
 	Text        string   `json:"text"`
+}
+
+// Config is the repository-local curation configuration.
+type Config struct {
+	CuratedPaths []string `json:"curated_paths,omitempty"`
+	ExcludePaths []string `json:"exclude_paths,omitempty"`
 }
 
 // DocInfo is the document extraction for one file.
@@ -96,13 +105,14 @@ type DocInfo struct {
 
 // Extraction is the per-file language extraction result stored for refresh.
 type Extraction struct {
-	Language string      `json:"language"`
-	Package  string      `json:"package,omitempty"`
-	Imports  []RawImport `json:"imports,omitempty"`
-	Decls    []RawDecl   `json:"decls,omitempty"`
-	Calls    []RawCall   `json:"calls,omitempty"`
-	Refs     []RawRef    `json:"refs,omitempty"`
-	Doc      *DocInfo    `json:"doc,omitempty"`
+	Language   string      `json:"language"`
+	Package    string      `json:"package,omitempty"`
+	Imports    []RawImport `json:"imports,omitempty"`
+	Decls      []RawDecl   `json:"decls,omitempty"`
+	Calls      []RawCall   `json:"calls,omitempty"`
+	Refs       []RawRef    `json:"refs,omitempty"`
+	Doc        *DocInfo    `json:"doc,omitempty"`
+	CodeChunks []DocChunk  `json:"code_chunks,omitempty"`
 }
 
 // FileEntry stores one file's content hash and extraction.
@@ -114,52 +124,60 @@ type FileEntry struct {
 
 // Index is the complete persisted index for one worktree.
 type Index struct {
-	SchemaVersion int                  `json:"schema_version"`
-	Root          string               `json:"root"`
-	BuiltAt       time.Time            `json:"built_at"`
-	BuiltAtCommit string               `json:"built_at_commit,omitempty"`
-	Dirty         bool                 `json:"dirty,omitempty"`
-	ModulePath    string               `json:"module_path,omitempty"`
-	Files         map[string]FileEntry `json:"files"`
-	Graph         graph.Graph          `json:"graph"`
-	Chunks        []DocChunk           `json:"chunks,omitempty"`
-	Warnings      []string             `json:"warnings,omitempty"`
+	SchemaVersion  int                  `json:"schema_version"`
+	Root           string               `json:"root"`
+	BuiltAt        time.Time            `json:"built_at"`
+	BuiltAtCommit  string               `json:"built_at_commit,omitempty"`
+	Dirty          bool                 `json:"dirty,omitempty"`
+	ModulePath     string               `json:"module_path,omitempty"`
+	Config         Config               `json:"config,omitempty"`
+	Files          map[string]FileEntry `json:"files"`
+	Graph          graph.Graph          `json:"graph"`
+	Chunks         []DocChunk           `json:"chunks,omitempty"`
+	EmbeddingModel string               `json:"embedding_model,omitempty"`
+	EmbeddingDim   int                  `json:"embedding_dim,omitempty"`
+	Vectors        map[string][]float32 `json:"-"`
+	Warnings       []string             `json:"warnings,omitempty"`
 }
 
 // UpdateStats reports what a build or refresh changed.
 type UpdateStats struct {
-	Root      string `json:"root"`
-	IndexPath string `json:"index_path"`
-	Files     int    `json:"files"`
-	Added     int    `json:"added"`
-	Changed   int    `json:"changed"`
-	Removed   int    `json:"removed"`
-	Unchanged int    `json:"unchanged"`
-	Nodes     int    `json:"nodes"`
-	Edges     int    `json:"edges"`
-	Docs      int    `json:"docs"`
-	Chunks    int    `json:"chunks"`
-	Warnings  int    `json:"warnings"`
-	Mode      string `json:"mode"`
+	Root           string `json:"root"`
+	IndexPath      string `json:"index_path"`
+	Files          int    `json:"files"`
+	Added          int    `json:"added"`
+	Changed        int    `json:"changed"`
+	Removed        int    `json:"removed"`
+	Unchanged      int    `json:"unchanged"`
+	Nodes          int    `json:"nodes"`
+	Edges          int    `json:"edges"`
+	Docs           int    `json:"docs"`
+	Chunks         int    `json:"chunks"`
+	Vectors        int    `json:"vectors"`
+	EmbeddingModel string `json:"embedding_model,omitempty"`
+	Warnings       int    `json:"warnings"`
+	Mode           string `json:"mode"`
 }
 
 // Status describes index presence and freshness.
 type StatusInfo struct {
-	Root          string `json:"root"`
-	IndexPath     string `json:"index_path"`
-	Exists        bool   `json:"exists"`
-	SchemaVersion int    `json:"schema_version,omitempty"`
-	BuiltAt       string `json:"built_at,omitempty"`
-	BuiltAtCommit string `json:"built_at_commit,omitempty"`
-	CurrentCommit string `json:"current_commit,omitempty"`
-	Dirty         bool   `json:"dirty,omitempty"`
-	Stale         bool   `json:"stale,omitempty"`
-	Files         int    `json:"files,omitempty"`
-	Nodes         int    `json:"nodes,omitempty"`
-	Edges         int    `json:"edges,omitempty"`
-	Docs          int    `json:"docs,omitempty"`
-	Chunks        int    `json:"chunks,omitempty"`
-	Warnings      int    `json:"warnings,omitempty"`
+	Root           string `json:"root"`
+	IndexPath      string `json:"index_path"`
+	Exists         bool   `json:"exists"`
+	SchemaVersion  int    `json:"schema_version,omitempty"`
+	BuiltAt        string `json:"built_at,omitempty"`
+	BuiltAtCommit  string `json:"built_at_commit,omitempty"`
+	CurrentCommit  string `json:"current_commit,omitempty"`
+	Dirty          bool   `json:"dirty,omitempty"`
+	Stale          bool   `json:"stale,omitempty"`
+	Files          int    `json:"files,omitempty"`
+	Nodes          int    `json:"nodes,omitempty"`
+	Edges          int    `json:"edges,omitempty"`
+	Docs           int    `json:"docs,omitempty"`
+	Chunks         int    `json:"chunks,omitempty"`
+	Vectors        int    `json:"vectors,omitempty"`
+	EmbeddingModel string `json:"embedding_model,omitempty"`
+	Warnings       int    `json:"warnings,omitempty"`
 }
 
 // Hit is one traversal result with the edge that led to it.
@@ -236,6 +254,9 @@ type ExactOptions struct {
 // ExactHit is one literal occurrence.
 type ExactHit struct {
 	Path        string   `json:"path"`
+	Kind        string   `json:"kind,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Symbol      string   `json:"symbol,omitempty"`
 	Heading     string   `json:"heading,omitempty"`
 	HeadingPath []string `json:"heading_path,omitempty"`
 	Line        int      `json:"line"`
@@ -256,13 +277,18 @@ type ExactResult struct {
 
 // LexicalOptions controls BM25 lexical search.
 type LexicalOptions struct {
-	PathPrefix string `json:"path_prefix,omitempty"`
-	Limit      int    `json:"limit,omitempty"`
+	PathPrefix       string `json:"path_prefix,omitempty"`
+	Limit            int    `json:"limit,omitempty"`
+	CuratedOnly      bool   `json:"curated_only,omitempty"`
+	IncludeUncurated bool   `json:"include_uncurated,omitempty"`
 }
 
 // LexicalHit is one ranked chunk match.
 type LexicalHit struct {
 	Path        string   `json:"path"`
+	Kind        string   `json:"kind,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Symbol      string   `json:"symbol,omitempty"`
 	Heading     string   `json:"heading,omitempty"`
 	HeadingPath []string `json:"heading_path,omitempty"`
 	LineStart   int      `json:"line_start"`
@@ -305,4 +331,70 @@ type DocStructure struct {
 	Headings      []HeadingInfo `json:"headings"`
 	OutgoingLinks []DocLinkInfo `json:"outgoing_links"`
 	IncomingLinks []DocLinkInfo `json:"incoming_links"`
+}
+
+// SemanticOptions controls vector search.
+type SemanticOptions struct {
+	PathPrefix       string `json:"path_prefix,omitempty"`
+	Limit            int    `json:"limit,omitempty"`
+	IncludeUncurated bool   `json:"include_uncurated,omitempty"`
+}
+
+// SemanticHit is one ranked vector match.
+type SemanticHit struct {
+	Path        string   `json:"path"`
+	Kind        string   `json:"kind,omitempty"`
+	Language    string   `json:"language,omitempty"`
+	Symbol      string   `json:"symbol,omitempty"`
+	Heading     string   `json:"heading,omitempty"`
+	HeadingPath []string `json:"heading_path,omitempty"`
+	LineStart   int      `json:"line_start"`
+	LineEnd     int      `json:"line_end"`
+	Score       float64  `json:"score"`
+	Snippet     string   `json:"snippet"`
+	ChunkID     string   `json:"chunk_id,omitempty"`
+}
+
+// SemanticResult is semantic search output.
+type SemanticResult struct {
+	Query string        `json:"query"`
+	Model string        `json:"model,omitempty"`
+	Total int           `json:"total"`
+	Hits  []SemanticHit `json:"hits"`
+}
+
+// HybridOptions controls lexical + semantic + rerank search.
+type HybridOptions struct {
+	PathPrefix       string `json:"path_prefix,omitempty"`
+	Limit            int    `json:"limit,omitempty"`
+	CandidateLimit   int    `json:"candidate_limit,omitempty"`
+	IncludeUncurated bool   `json:"include_uncurated,omitempty"`
+	NoRerank         bool   `json:"no_rerank,omitempty"`
+}
+
+// HybridHit is one fused and reranked hit.
+type HybridHit struct {
+	Path          string   `json:"path"`
+	Kind          string   `json:"kind,omitempty"`
+	Language      string   `json:"language,omitempty"`
+	Symbol        string   `json:"symbol,omitempty"`
+	Heading       string   `json:"heading,omitempty"`
+	HeadingPath   []string `json:"heading_path,omitempty"`
+	LineStart     int      `json:"line_start"`
+	LineEnd       int      `json:"line_end"`
+	Score         float64  `json:"score"`
+	LexicalScore  float64  `json:"lexical_score,omitempty"`
+	SemanticScore float64  `json:"semantic_score,omitempty"`
+	RerankScore   float64  `json:"rerank_score,omitempty"`
+	Snippet       string   `json:"snippet"`
+	ChunkID       string   `json:"chunk_id,omitempty"`
+}
+
+// HybridResult is hybrid search output.
+type HybridResult struct {
+	Query       string      `json:"query"`
+	Embedding   string      `json:"embedding_model,omitempty"`
+	RerankModel string      `json:"rerank_model,omitempty"`
+	Total       int         `json:"total"`
+	Hits        []HybridHit `json:"hits"`
 }

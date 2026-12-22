@@ -146,6 +146,15 @@ func (s *Server) execute(req Request) (any, error) {
 			depth = 1
 		}
 		return eng.Related(req.Symbol, depth)
+	case "semantic":
+		return eng.SemanticSearch(context.Background(), req.Query, index.SemanticOptions{
+			PathPrefix: req.PathPrefix, Limit: req.Limit, IncludeUncurated: req.IncludeUncurated,
+		})
+	case "hybrid":
+		return eng.HybridSearch(context.Background(), req.Query, index.HybridOptions{
+			PathPrefix: req.PathPrefix, Limit: req.Limit, CandidateLimit: req.CandidateLimit,
+			IncludeUncurated: req.IncludeUncurated, NoRerank: req.NoRerank,
+		})
 	default:
 		return nil, fmt.Errorf("unknown op %q", req.Op)
 	}

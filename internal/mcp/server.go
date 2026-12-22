@@ -209,6 +209,12 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, 
 		req.Op, req.Symbol = "structure", pathOrSymbol()
 	case "docs_related":
 		req.Op, req.Symbol, req.Depth = "related", pathOrSymbol(), intVal("depth")
+	case "search_semantic":
+		req.Op, req.Query, req.PathPrefix, req.Limit = "semantic", str("query"), str("path_prefix"), intVal("limit")
+		req.IncludeUncurated = boolVal("include_uncurated")
+	case "search_hybrid":
+		req.Op, req.Query, req.PathPrefix, req.Limit = "hybrid", str("query"), str("path_prefix"), intVal("limit")
+		req.CandidateLimit, req.IncludeUncurated, req.NoRerank = intVal("candidate_limit"), boolVal("include_uncurated"), boolVal("no_rerank")
 	default:
 		return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
 	}
@@ -402,6 +408,40 @@ func toolDefinitions() []map[string]any {
 					"worktree": worktree,
 				},
 				"required":             []string{"path"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "search_semantic",
+			"description": "Rank curated document and code chunks by local embedding similarity.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":             map[string]any{"type": "string", "description": "Natural-language query."},
+					"path_prefix":       map[string]any{"type": "string", "description": "Optional path prefix filter."},
+					"limit":             map[string]any{"type": "integer", "minimum": 1, "description": "Maximum hits (default 10)."},
+					"include_uncurated": map[string]any{"type": "boolean", "description": "Include paths outside the curated selection."},
+					"worktree":          worktree,
+				},
+				"required":             []string{"query"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "search_hybrid",
+			"description": "Fuse lexical and semantic candidates over curated document and code chunks, then rerank.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":             map[string]any{"type": "string", "description": "Natural-language or keyword query."},
+					"path_prefix":       map[string]any{"type": "string", "description": "Optional path prefix filter."},
+					"limit":             map[string]any{"type": "integer", "minimum": 1, "description": "Maximum hits (default 10)."},
+					"candidate_limit":   map[string]any{"type": "integer", "minimum": 1, "description": "Candidates per retriever before fusion (default 50)."},
+					"include_uncurated": map[string]any{"type": "boolean", "description": "Include paths outside the curated selection."},
+					"no_rerank":         map[string]any{"type": "boolean", "description": "Skip reranking and use fused rank order."},
+					"worktree":          worktree,
+				},
+				"required":             []string{"query"},
 				"additionalProperties": false,
 			},
 		},

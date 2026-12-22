@@ -159,11 +159,13 @@ and edge provenance.
   explain, path, ambiguity errors, and JSON output.
 - Daemon/MCP tests over a temporary Unix socket and stdio transport, including
   initialize, tools/list, tools/call, and error handling.
+- Embedding/reranker tests for deterministic normalization, local reranking,
+  HTTP embedding/rerank adapters, curation filtering, vector reuse on refresh,
+  and model mismatch handling.
 - `make check` (gofmt, vet, tests) and `make race`.
 
 ### 6. Phase 1 non-goals
 
-- Semantic/vector search and reranking.
 - Provider plugin loading and repository-specific query providers.
 - Automatic integration into any consuming repository's worktree preparation.
 - Automatic background watching or index refresh on query.
@@ -185,7 +187,9 @@ Implemented in the current tree:
   outgoing links, and bidirectional related-document traversal.
 - CLI and MCP tools for lexical search, exact search, document structure, and
   related documents.
-- Index schema version 2; older indexes report that rebuild is required.
+- Index schema version 2 introduced document chunks and links (current schema is
+  version 3 with code chunks and embeddings); older indexes report that rebuild
+  is required.
 
 Remaining for Phase 2:
 
@@ -194,12 +198,35 @@ Remaining for Phase 2:
 - Add provider result caching keyed by worktree commit, config hash, and
   provider version, with graceful failure isolation.
 
-## Phase 3 — semantic and hybrid retrieval
+## Phase 3 — semantic and hybrid retrieval (implemented)
 
-- Add local embeddings and a vector store with hybrid rank fusion and optional
-  local reranking over curated code and documentation chunks.
-- Keep lexical exact search authoritative for identifiers and citations.
-- Add citation verification and snippet provenance for agent workflows.
+Implemented in the current tree:
+
+- Declaration-aware code chunks alongside document chunks, stored per file and
+  refreshed incrementally.
+- Repository curation config (`.puku.json`): `curated_paths` allowlist,
+  `exclude_paths` exclusion list, path/prefix/glob matching; semantic and hybrid
+  queries default to curated chunks.
+- Local embedding provider with deterministic feature-hashing default and an
+  optional local OpenAI-compatible HTTP endpoint (`PUKU_EMBEDDING_URL`,
+  `PUKU_EMBEDDING_MODEL`).
+- Compact binary content-addressed vector cache (`vectors.bin`) with reuse by
+  chunk text hash across refresh; embedding model/dimension metadata stored in
+  the index, with mismatch detection and refresh/rebuild guidance.
+- Local deterministic overlap/phrase reranker default and optional local HTTP
+  reranker endpoint (`PUKU_RERANK_URL`, `PUKU_RERANK_MODEL`).
+- Semantic cosine search and hybrid search using reciprocal rank fusion over
+  lexical + semantic candidates, reranking of top candidates, and lexical,
+  semantic, and rerank scores with snippets and provenance.
+- CLI and MCP tools: `semantic`, `hybrid`, `search_semantic`, `search_hybrid`.
+- Index schema version 3; older indexes require `puku index refresh` or rebuild.
+
+Remaining:
+
+- Add citation verification and explicit snippet provenance checks for agent
+  workflows beyond returned file/line/column/chunk IDs.
+- Add optional cross-encoder or model-native reranker adapters beyond the local
+  overlap and generic HTTP endpoints as concrete local runtimes are selected.
 
 ## Public repository constraints
 

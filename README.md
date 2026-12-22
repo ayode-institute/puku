@@ -15,8 +15,9 @@ stdio MCP server.
 
 Puku owns indexing and query execution once, instead of requiring every
 repository and agent workflow to implement its own graph builder. It also
-indexes Markdown and text into heading-aware chunks for lexical search, exact
-identifier search, and document-structure links.
+indexes Markdown/text and source code into chunks for lexical search, exact
+identifier search, document-structure links, local embeddings, and hybrid
+reranked search.
 
 Indexed repositories are read-only; Puku writes only to its own cache directory
 and local daemon socket.
@@ -50,10 +51,12 @@ The current implementation includes:
   explain, path, and status
 - lexical BM25 search, literal exact/restatement search, heading-aware chunks,
   and document-structure links/outlines
+- curated docs and code chunks with local embeddings, vector similarity search,
+  hybrid rank fusion, and local reranking
 - a local Unix-socket daemon and a thin stdio MCP server
 
-Semantic/vector search and repository-local provider plugins are planned for
-later phases. See [docs/implementation-plan.md](docs/implementation-plan.md).
+Repository-local provider plugins remain planned for a later phase. See
+[docs/implementation-plan.md](docs/implementation-plan.md).
 
 ## Install
 
@@ -121,12 +124,14 @@ puku query lexical   <query> [--path-prefix DIR] [--limit N]
 puku query exact     <query> [--path-prefix DIR] [--case-sensitive] [--limit N] [--all]
 puku query structure <path>
 puku query related   <path> [--depth N]
+puku query semantic  <query> [--path-prefix DIR] [--limit N]
+puku query hybrid    <query> [--path-prefix DIR] [--limit N] [--candidate-limit N] [--no-rerank]
 ```
 
 Top-level aliases `puku affected`, `puku callers`, `puku callees`,
 `puku references`, `puku symbol`, `puku explain`, `puku path`, `puku status`,
-`puku lexical`, `puku exact`, `puku structure`, `puku related`, and
-`puku docs structure|related` are also accepted.
+`puku lexical`, `puku exact`, `puku structure`, `puku related`, `puku semantic`,
+`puku hybrid`, and `puku docs structure|related` are also accepted.
 
 Query flags:
 
@@ -139,6 +144,9 @@ Query flags:
 - `--path-prefix DIR` — restrict document search to a path prefix
 - `--case-sensitive` — exact search matches case exactly
 - `--all` — return all exact occurrences up to the safety cap
+- `--candidate-limit N` — candidates per retriever before hybrid fusion
+- `--include-uncurated` — include paths outside the curated selection
+- `--no-rerank` — skip reranking and use fused rank order
 
 `affected` performs a reverse traversal over dependency relations (calls,
 references, imports, embeddings/inheritance, and related relations) and
@@ -161,6 +169,11 @@ Document search details:
 - `structure` returns a document's headings (with level and line) plus outgoing
   and incoming links.
 - `related` traverses document links in both directions.
+- `semantic` ranks curated document and code chunks by cosine similarity to the
+  query vector.
+- `hybrid` fuses lexical BM25 and semantic candidates with reciprocal rank
+  fusion, then reranks the top candidates and returns lexical, semantic, and
+  rerank scores with snippets.
 
 Markdown extraction ignores headings and links inside fenced code blocks,
 tracks heading hierarchy, resolves relative file links and `#anchor` heading
@@ -174,6 +187,51 @@ Relations: calls
 Depth: 1
 - Worker.Run [calls] lib/a.go:L7
 ```
+
+## Semantic retrieval and curation
+
+Semantic and hybrid queries operate over **curated** document and code chunks.
+
+- Default curation includes all indexed document and code chunks.
+- Repository-local `.puku.json` selects or excludes paths:
+
+```json
+{
+  "curated_paths": ["docs/", "src/", "README.md"],
+  "exclude_paths": ["docs/private/"]
+}
+```
+
+`curated_paths` is an allowlist when non-empty; `exclude_paths` always wins.
+Patterns support literal paths, directory prefixes, `/**` suffixes, and simple
+`*`/`?` path globs. Lexical and exact search still index all extracted chunks;
+semantic and hybrid search filter to the curated selection unless
+`--include-uncurated` is passed.
+
+Embeddings and reranking are local by default:
+
+- **Embedding:** deterministic local feature-hashing (`local-hash-v1:256`)
+  with camel-case/identifier tokenization and L2 normalization.
+- **Reranker:** deterministic local overlap/phrase reranker
+  (`local-overlap-v1`).
+
+To use a local neural embedding or reranker server, set:
+
+```sh
+PUKU_EMBEDDING_URL=http://127.0.0.1:8080/v1/embeddings
+PUKU_EMBEDDING_MODEL=local-embedding-model
+PUKU_RERANK_URL=http://127.0.0.1:8081/rerank
+PUKU_RERANK_MODEL=local-reranker-model
+```
+
+The embedding endpoint accepts an OpenAI-compatible request
+`{"model": "...", "input": ["..."]}` and returns either
+`data[].embedding` or an `embeddings` array. The rerank endpoint accepts
+`{"model": "...", "query": "...", "documents": [...]}` and returns either
+`results` entries with `index` and `relevance_score`/`score`, or a `scores`
+array. Changing the embedding model or dimension requires
+`puku index refresh` or `puku index rebuild`; unchanged chunk vectors are reused
+by content hash during refresh.
 
 ## MCP server and daemon
 
@@ -220,6 +278,8 @@ MCP tools:
 | `search_exact` | Literal substring search with line/column hits and `all` |
 | `docs_structure` | Document headings and outgoing/incoming links |
 | `docs_related` | Linked documents in either direction |
+| `search_semantic` | Local embedding similarity over curated chunks |
+| `search_hybrid` | Lexical + semantic fusion with local reranking |
 
 Every tool accepts an optional `worktree` argument to override the bound
 worktree for that call. Tool results are JSON text content carrying node and
@@ -230,9 +290,11 @@ edge provenance (file, line, relation).
 - Cache home: `$PUKU_HOME`, otherwise `$XDG_CACHE_HOME/puku`, otherwise
   `~/.cache/puku`.
 - One index directory per canonical worktree, keyed by a hash of its root.
-- Index data is gzip-compressed JSON with a schema version (currently 2) and
+- Index data is gzip-compressed JSON with a schema version (currently 3) and
   deterministic node/edge ordering. It stores code-graph nodes/edges, document
-  chunks, headings, and document-link edges.
+  and code chunks, headings, document-link edges, curation config, and embedding
+  model metadata. Chunk vectors are stored in a compact binary `vectors.bin`
+  cache alongside the index and reused by content hash.
 - Writes are atomic (temporary file, sync, rename). A lock file serializes
   build/refresh/rebuild operations for the same worktree.
 - The daemon reloads a cached index when the index file changes.
@@ -252,6 +314,7 @@ edge provenance (file, line, relation).
 | Go modules | Module declaration and `require` dependencies |
 | Markdown/MDX | Headings, heading hierarchy, internal links/anchors, heading-aware chunks |
 | Plain text | Line-range chunks for lexical and exact search |
+| Source code | Declaration-aware chunks for lexical, exact, semantic, and hybrid search |
 
 Unsupported files are not indexed. Puku is a static indexer; dynamic dispatch
 through interfaces or reflection may appear only through references or may be
@@ -260,8 +323,8 @@ absent.
 ## Implementation plan
 
 See [docs/implementation-plan.md](docs/implementation-plan.md) for the
-architecture, data model, verification plan, implemented lexical/document
-structure support, and later phases.
+architecture, data model, verification plan, implemented lexical/document/
+semantic support, and later phases.
 
 ## License
 

@@ -54,7 +54,7 @@ func run(args []string) error {
 	case "query":
 		return runQuery(args[1:])
 	case "affected", "callers", "callees", "references", "symbol", "explain", "path", "status",
-		"lexical", "exact", "structure", "related":
+		"lexical", "exact", "structure", "related", "semantic", "hybrid":
 		return runQuery(args)
 	case "docs":
 		if len(args) < 2 {
@@ -91,6 +91,8 @@ Commands:
   query exact <query>      Literal substring search with line/column hits
   query structure <path>   Document headings and outgoing/incoming links
   query related <path>     Documents linked in either direction
+  query semantic <query>   Local embedding similarity over curated chunks
+  query hybrid <query>     Lexical + semantic fusion with local reranking
   docs structure <path>    Alias for query structure
   docs related <path>      Alias for query related
   daemon                   Run the local query daemon
@@ -98,7 +100,8 @@ Commands:
   version                  Print version information
 
 Query flags: --json, --home DIR, --root PATH, --depth N, --relation R (repeatable), --limit N,
-             --path-prefix DIR, --case-sensitive, --all
+             --path-prefix DIR, --case-sensitive, --all, --candidate-limit N,
+             --include-uncurated, --no-rerank
 Index flags: --json, --home DIR
 `)
 }
@@ -195,6 +198,7 @@ func runIndex(args []string) error {
 		fmt.Printf("  files: %d (added %d, changed %d, removed %d, unchanged %d)\n", stats.Files, stats.Added, stats.Changed, stats.Removed, stats.Unchanged)
 		fmt.Printf("  graph: %d nodes, %d edges\n", stats.Nodes, stats.Edges)
 		fmt.Printf("  docs: %d files, %d chunks\n", stats.Docs, stats.Chunks)
+		fmt.Printf("  vectors: %d (model: %s)\n", stats.Vectors, stats.EmbeddingModel)
 		if stats.Warnings > 0 {
 			fmt.Printf("  warnings: %d\n", stats.Warnings)
 		}
@@ -229,6 +233,9 @@ func runQuery(args []string) error {
 	pathPrefix := fs.String("path-prefix", "", "document path prefix filter")
 	caseSensitive := fs.Bool("case-sensitive", false, "case-sensitive exact search")
 	all := fs.Bool("all", false, "return all exact occurrences")
+	candidateLimit := fs.Int("candidate-limit", 0, "candidates per retriever before fusion")
+	includeUncurated := fs.Bool("include-uncurated", false, "include paths outside the curated selection")
+	noRerank := fs.Bool("no-rerank", false, "skip reranking")
 	var rels stringList
 	fs.Var(&rels, "relation", "relation filter (repeatable)")
 	pos, err := parseInterspersed(fs, args[1:])
@@ -388,6 +395,29 @@ func runQuery(args []string) error {
 			return writeJSON(res)
 		}
 		printNeighbor("Related docs for", res)
+	case "semantic":
+		res, err := eng.SemanticSearch(context.Background(), pos[0], index.SemanticOptions{
+			PathPrefix: *pathPrefix, Limit: *limit, IncludeUncurated: *includeUncurated,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		printSemantic(res)
+	case "hybrid":
+		res, err := eng.HybridSearch(context.Background(), pos[0], index.HybridOptions{
+			PathPrefix: *pathPrefix, Limit: *limit, CandidateLimit: *candidateLimit,
+			IncludeUncurated: *includeUncurated, NoRerank: *noRerank,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		printHybrid(res)
 	default:
 		return fmt.Errorf("unknown query subcommand %q", sub)
 	}
@@ -413,6 +443,8 @@ func printStatus(st index.StatusInfo) {
 	fmt.Printf("edges: %d\n", st.Edges)
 	fmt.Printf("docs: %d\n", st.Docs)
 	fmt.Printf("chunks: %d\n", st.Chunks)
+	fmt.Printf("vectors: %d\n", st.Vectors)
+	fmt.Printf("embedding_model: %s\n", st.EmbeddingModel)
 	if st.Warnings > 0 {
 		fmt.Printf("warnings: %d\n", st.Warnings)
 	}
@@ -547,6 +579,48 @@ func printStructure(res index.DocStructure) {
 		for _, l := range res.IncomingLinks {
 			fmt.Printf("- %s [%s] L%d\n", l.TargetLabel, l.Relation, l.Line)
 		}
+	}
+}
+
+func printSemantic(res index.SemanticResult) {
+	fmt.Printf("Semantic matches for %q (model: %s)\n", res.Query, res.Model)
+	if len(res.Hits) == 0 {
+		fmt.Println("No matches found.")
+		return
+	}
+	fmt.Printf("Total chunks: %d\n", res.Total)
+	for _, h := range res.Hits {
+		loc := fmt.Sprintf("%s:L%d-L%d", h.Path, h.LineStart, h.LineEnd)
+		if h.Kind != "" {
+			loc += " [" + h.Kind + "]"
+		}
+		if h.Symbol != "" {
+			loc += " " + h.Symbol
+		} else if h.Heading != "" {
+			loc += " [" + strings.Join(h.HeadingPath, " > ") + "]"
+		}
+		fmt.Printf("- %.4f %s\n  %s\n", h.Score, loc, h.Snippet)
+	}
+}
+
+func printHybrid(res index.HybridResult) {
+	fmt.Printf("Hybrid matches for %q (embedding: %s, rerank: %s)\n", res.Query, res.Embedding, res.RerankModel)
+	if len(res.Hits) == 0 {
+		fmt.Println("No matches found.")
+		return
+	}
+	fmt.Printf("Total candidates: %d\n", res.Total)
+	for _, h := range res.Hits {
+		loc := fmt.Sprintf("%s:L%d-L%d", h.Path, h.LineStart, h.LineEnd)
+		if h.Kind != "" {
+			loc += " [" + h.Kind + "]"
+		}
+		if h.Symbol != "" {
+			loc += " " + h.Symbol
+		} else if h.Heading != "" {
+			loc += " [" + strings.Join(h.HeadingPath, " > ") + "]"
+		}
+		fmt.Printf("- %.4f %s (lex %.3f, sem %.3f, rerank %.3f)\n  %s\n", h.Score, loc, h.LexicalScore, h.SemanticScore, h.RerankScore, h.Snippet)
 	}
 }
 

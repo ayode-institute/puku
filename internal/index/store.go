@@ -8,6 +8,7 @@ package index
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ayode-institute/puku/internal/embed"
 )
 
 type extractionResult struct {
@@ -46,6 +49,9 @@ func collectChunks(files map[string]FileEntry) []DocChunk {
 	for _, ent := range files {
 		if ent.Extraction.Doc != nil {
 			chunks = append(chunks, ent.Extraction.Doc.Chunks...)
+		}
+		if len(ent.Extraction.CodeChunks) > 0 {
+			chunks = append(chunks, ent.Extraction.CodeChunks...)
 		}
 	}
 	sort.Slice(chunks, func(i, j int) bool {
@@ -274,6 +280,11 @@ func Refresh(opts Options) (UpdateStats, error) {
 			return err
 		}
 		newFiles, added, changed, removed, unchanged, warnings := refreshFiles(root, rels, idx.Files)
+		cfg, err := readConfig(root)
+		if err != nil {
+			return err
+		}
+		idx.Config = cfg
 		idx.Files = newFiles
 		idx.Warnings = warnings
 		idx.Root = root
@@ -283,6 +294,14 @@ func Refresh(opts Options) (UpdateStats, error) {
 		idx.SchemaVersion = SchemaVersion
 		idx.BuiltAt = time.Now().UTC()
 		idx.BuiltAtCommit, idx.Dirty = gitInfo(root)
+		vectors, model, dim, err := embedChunks(context.Background(), embed.FromEnv(), idx.Chunks, idx.EmbeddingModel, idx.EmbeddingDim, idx.Vectors)
+		if err != nil {
+			return err
+		}
+		idx.EmbeddingModel, idx.EmbeddingDim = model, dim
+		if err := SaveVectors(home, root, model, dim, vectors); err != nil {
+			return err
+		}
 		if err := SaveIndex(home, root, idx); err != nil {
 			return err
 		}
@@ -291,6 +310,7 @@ func Refresh(opts Options) (UpdateStats, error) {
 			Added: added, Changed: changed, Removed: removed, Unchanged: unchanged,
 			Nodes: len(idx.Graph.Nodes), Edges: len(idx.Graph.Edges),
 			Docs: countDocs(idx.Files), Chunks: len(idx.Chunks),
+			Vectors: countVectors(idx.Chunks, vectors), EmbeddingModel: model,
 			Warnings: len(idx.Warnings), Mode: "refresh",
 		}
 		return nil
@@ -335,6 +355,10 @@ func buildLocked(home, root string) (UpdateStats, error) {
 	if err != nil {
 		return UpdateStats{}, err
 	}
+	cfg, err := readConfig(root)
+	if err != nil {
+		return UpdateStats{}, err
+	}
 	files, warnings := extractAll(root, rels)
 	modulePath := parseModulePath(root)
 	head, dirty := gitInfo(root)
@@ -345,11 +369,20 @@ func buildLocked(home, root string) (UpdateStats, error) {
 		BuiltAtCommit: head,
 		Dirty:         dirty,
 		ModulePath:    modulePath,
+		Config:        cfg,
 		Files:         files,
 		Warnings:      warnings,
 		Graph:         resolveGraph(root, modulePath, files),
 	}
 	idx.Chunks = collectChunks(idx.Files)
+	vectors, model, dim, err := embedChunks(context.Background(), embed.FromEnv(), idx.Chunks, "", 0, nil)
+	if err != nil {
+		return UpdateStats{}, err
+	}
+	idx.EmbeddingModel, idx.EmbeddingDim = model, dim
+	if err := SaveVectors(home, root, model, dim, vectors); err != nil {
+		return UpdateStats{}, err
+	}
 	if err := SaveIndex(home, root, idx); err != nil {
 		return UpdateStats{}, err
 	}
@@ -357,6 +390,7 @@ func buildLocked(home, root string) (UpdateStats, error) {
 		Root: root, IndexPath: IndexPath(home, root), Files: len(idx.Files),
 		Added: len(idx.Files), Nodes: len(idx.Graph.Nodes), Edges: len(idx.Graph.Edges),
 		Docs: countDocs(idx.Files), Chunks: len(idx.Chunks),
+		Vectors: countVectors(idx.Chunks, vectors), EmbeddingModel: model,
 		Warnings: len(idx.Warnings), Mode: "build",
 	}, nil
 }
@@ -419,6 +453,10 @@ func LoadIndex(home, root string) (*Index, error) {
 		}
 		return nil, err
 	}
+	model, dim, vectors, verr := loadVectors(VectorsPath(home, resolved))
+	if verr == nil && model == idx.EmbeddingModel && dim == idx.EmbeddingDim {
+		idx.Vectors = vectors
+	}
 	return idx, nil
 }
 
@@ -467,6 +505,9 @@ func Status(opts Options) (StatusInfo, error) {
 		}
 		return st, err
 	}
+	if model, dim, vectors, verr := loadVectors(VectorsPath(home, root)); verr == nil && model == idx.EmbeddingModel && dim == idx.EmbeddingDim {
+		idx.Vectors = vectors
+	}
 	st.Exists = true
 	st.SchemaVersion = idx.SchemaVersion
 	st.BuiltAt = idx.BuiltAt.Format(time.RFC3339)
@@ -476,6 +517,8 @@ func Status(opts Options) (StatusInfo, error) {
 	st.Edges = len(idx.Graph.Edges)
 	st.Docs = countDocs(idx.Files)
 	st.Chunks = len(idx.Chunks)
+	st.Vectors = countVectors(idx.Chunks, idx.Vectors)
+	st.EmbeddingModel = idx.EmbeddingModel
 	st.Warnings = len(idx.Warnings)
 	if idx.SchemaVersion != SchemaVersion {
 		st.Stale = true

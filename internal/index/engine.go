@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ayode-institute/puku/internal/embed"
 	"github.com/ayode-institute/puku/internal/graph"
 )
 
@@ -36,11 +37,15 @@ type Engine struct {
 	out       map[string][]adjEdge
 	in        map[string][]adjEdge
 
-	chunks     []DocChunk
-	chunkLower []string
-	docLen     []int
-	postings   map[string][]chunkPosting
-	avgDocLen  float64
+	chunks       []DocChunk
+	chunkLower   []string
+	chunkByID    map[string]int
+	chunkVectors [][]float32
+	docLen       []int
+	postings     map[string][]chunkPosting
+	avgDocLen    float64
+	embedder     embed.Embedder
+	reranker     embed.Reranker
 }
 
 type chunkPosting struct {
@@ -58,6 +63,9 @@ func NewEngine(idx *Index) *Engine {
 		fileNodes: map[string][]string{},
 		out:       map[string][]adjEdge{},
 		in:        map[string][]adjEdge{},
+		chunkByID: map[string]int{},
+		embedder:  embed.FromEnv(),
+		reranker:  embed.RerankerFromEnv(),
 	}
 	for _, n := range idx.Graph.Nodes {
 		e.nodes[n.ID] = n
