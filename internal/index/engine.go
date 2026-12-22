@@ -35,6 +35,17 @@ type Engine struct {
 	fileNodes map[string][]string
 	out       map[string][]adjEdge
 	in        map[string][]adjEdge
+
+	chunks     []DocChunk
+	chunkLower []string
+	docLen     []int
+	postings   map[string][]chunkPosting
+	avgDocLen  float64
+}
+
+type chunkPosting struct {
+	index int
+	tf    int
 }
 
 // NewEngine builds lookup and adjacency structures for idx.
@@ -62,6 +73,7 @@ func NewEngine(idx *Index) *Engine {
 		e.out[ed.Source] = append(e.out[ed.Source], adjEdge{edge: ed, other: ed.Target})
 		e.in[ed.Target] = append(e.in[ed.Target], adjEdge{edge: ed, other: ed.Source})
 	}
+	e.buildSearchIndex()
 	return e
 }
 

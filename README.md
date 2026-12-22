@@ -14,9 +14,16 @@ methods, then serves dependency queries through a CLI, a local daemon, and a
 stdio MCP server.
 
 Puku owns indexing and query execution once, instead of requiring every
-repository and agent workflow to implement its own graph builder. Indexed
-repositories are read-only; Puku writes only to its own cache directory and
-local daemon socket.
+repository and agent workflow to implement its own graph builder. It also
+indexes Markdown and text into heading-aware chunks for lexical search, exact
+identifier search, and document-structure links.
+
+Indexed repositories are read-only; Puku writes only to its own cache directory
+and local daemon socket.
+
+![A male puku near South Luangwa National Park, Zambia](https://upload.wikimedia.org/wikipedia/commons/thumb/c/ce/Kobus_vardonii_%28male_portrait%29.jpg/960px-Kobus_vardonii_%28male_portrait%29.jpg)
+
+*A male puku (Kobus vardonii) near South Luangwa National Park, Zambia. Photograph: Hans Hillewaert, CC BY-SA 4.0, via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Kobus_vardonii_(male_portrait).jpg).*
 
 ## Contents
 
@@ -34,16 +41,19 @@ local daemon socket.
 
 ## Status
 
-Phase 1 covers code-graph indexing and queries only. It includes:
+The current implementation includes:
 
-- Go, Python, JavaScript/TypeScript, shell, SQL, Lua/PHP, and Go module extraction
+- Go, Python, JavaScript/TypeScript, shell, SQL, Lua/PHP, Go module, Markdown,
+  and plain-text extraction
 - persistent per-worktree indexes with build, refresh, and rebuild commands
-- affected, callers, callees, references, symbol search, explain, path, and status queries
+- code-graph queries: affected, callers, callees, references, symbol search,
+  explain, path, and status
+- lexical BM25 search, literal exact/restatement search, heading-aware chunks,
+  and document-structure links/outlines
 - a local Unix-socket daemon and a thin stdio MCP server
 
-Lexical search, semantic search, document-structure links, and repository-local
-provider plugins are planned for later phases. See
-[docs/implementation-plan.md](docs/implementation-plan.md).
+Semantic/vector search and repository-local provider plugins are planned for
+later phases. See [docs/implementation-plan.md](docs/implementation-plan.md).
 
 ## Install
 
@@ -107,11 +117,16 @@ puku query symbol    <query>  [--limit N]
 puku query explain   <symbol>
 puku query path      <from> <to>
 puku query status    [path]
+puku query lexical   <query> [--path-prefix DIR] [--limit N]
+puku query exact     <query> [--path-prefix DIR] [--case-sensitive] [--limit N] [--all]
+puku query structure <path>
+puku query related   <path> [--depth N]
 ```
 
 Top-level aliases `puku affected`, `puku callers`, `puku callees`,
-`puku references`, `puku symbol`, `puku explain`, `puku path`, and `puku status`
-are also accepted.
+`puku references`, `puku symbol`, `puku explain`, `puku path`, `puku status`,
+`puku lexical`, `puku exact`, `puku structure`, `puku related`, and
+`puku docs structure|related` are also accepted.
 
 Query flags:
 
@@ -120,7 +135,10 @@ Query flags:
 - `--root PATH` / `--worktree PATH` — target worktree
 - `--relation R` — relation filter, repeatable
 - `--depth N` — traversal depth
-- `--limit N` — maximum symbol matches
+- `--limit N` — maximum results
+- `--path-prefix DIR` — restrict document search to a path prefix
+- `--case-sensitive` — exact search matches case exactly
+- `--all` — return all exact occurrences up to the safety cap
 
 `affected` performs a reverse traversal over dependency relations (calls,
 references, imports, embeddings/inheritance, and related relations) and
@@ -131,6 +149,22 @@ method are reachable from the owner type.
 Symbol resolution accepts a node ID, exact label, bare callable name (with or
 without trailing `()`), file path, or unique substring. Ambiguous queries fail
 with candidate lists instead of guessing.
+
+Document search details:
+
+- `lexical` uses BM25 over heading-aware chunks with identifier/camel-case
+  tokenization. It returns ranked chunks with path, heading breadcrumb, line
+  range, score, and snippet.
+- `exact` performs literal substring matching (case-insensitive by default) and
+  returns path, heading breadcrumb, line, column, match, and snippet. Use
+  `--all` or the MCP `all` flag to find every restatement.
+- `structure` returns a document's headings (with level and line) plus outgoing
+  and incoming links.
+- `related` traverses document links in both directions.
+
+Markdown extraction ignores headings and links inside fenced code blocks,
+tracks heading hierarchy, resolves relative file links and `#anchor` heading
+links, and skips external URLs.
 
 Example output:
 
@@ -182,6 +216,10 @@ MCP tools:
 | `code_graph_explain` | Node details and incident edges |
 | `code_graph_path` | Shortest undirected path between two nodes |
 | `code_graph_status` | Index presence and staleness |
+| `search_lexical` | BM25 lexical search over document chunks |
+| `search_exact` | Literal substring search with line/column hits and `all` |
+| `docs_structure` | Document headings and outgoing/incoming links |
+| `docs_related` | Linked documents in either direction |
 
 Every tool accepts an optional `worktree` argument to override the bound
 worktree for that call. Tool results are JSON text content carrying node and
@@ -192,8 +230,9 @@ edge provenance (file, line, relation).
 - Cache home: `$PUKU_HOME`, otherwise `$XDG_CACHE_HOME/puku`, otherwise
   `~/.cache/puku`.
 - One index directory per canonical worktree, keyed by a hash of its root.
-- Index data is gzip-compressed JSON with a schema version and deterministic
-  node/edge ordering.
+- Index data is gzip-compressed JSON with a schema version (currently 2) and
+  deterministic node/edge ordering. It stores code-graph nodes/edges, document
+  chunks, headings, and document-link edges.
 - Writes are atomic (temporary file, sync, rename). A lock file serializes
   build/refresh/rebuild operations for the same worktree.
 - The daemon reloads a cached index when the index file changes.
@@ -211,6 +250,8 @@ edge provenance (file, line, relation).
 | SQL | Procedures, functions, tables, views, triggers, calls, table references |
 | Lua/PHP | Function definitions and call scanning |
 | Go modules | Module declaration and `require` dependencies |
+| Markdown/MDX | Headings, heading hierarchy, internal links/anchors, heading-aware chunks |
+| Plain text | Line-range chunks for lexical and exact search |
 
 Unsupported files are not indexed. Puku is a static indexer; dynamic dispatch
 through interfaces or reflection may appear only through references or may be
@@ -218,8 +259,9 @@ absent.
 
 ## Implementation plan
 
-See [docs/implementation-plan.md](docs/implementation-plan.md) for the Phase 1
-scope, architecture, data model, verification plan, and later phases.
+See [docs/implementation-plan.md](docs/implementation-plan.md) for the
+architecture, data model, verification plan, implemented lexical/document
+structure support, and later phases.
 
 ## License
 

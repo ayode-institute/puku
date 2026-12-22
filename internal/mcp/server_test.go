@@ -67,8 +67,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 		t.Fatalf("serverInfo = %+v", info)
 	}
 	tools := resps[1]["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 8 {
-		t.Fatalf("tools = %d, want 8", len(tools))
+	if len(tools) != 12 {
+		t.Fatalf("tools = %d, want 12", len(tools))
 	}
 }
 
@@ -117,5 +117,41 @@ func TestUnknownMethodAndParseError(t *testing.T) {
 	}
 	if resps[0]["error"] == nil || resps[1]["error"] == nil {
 		t.Fatalf("expected errors: %+v", resps)
+	}
+}
+
+func TestDocAndSearchToolCalls(t *testing.T) {
+	q := &fakeQuerier{}
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_lexical","arguments":{"query":"widget","path_prefix":"docs","limit":5}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_exact","arguments":{"query":"ID","path_prefix":"docs","case_sensitive":true,"limit":2,"all":true}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"docs_structure","arguments":{"path":"docs/guide.md"}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"docs_related","arguments":{"path":"docs/guide.md","depth":2}}}` + "\n"
+	resps := runMCP(t, q, input)
+	if len(resps) != 4 {
+		t.Fatalf("responses = %d, want 4", len(resps))
+	}
+	// Run the calls individually to inspect each captured request.
+	cases := []struct {
+		line string
+		op   string
+	}{
+		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_lexical","arguments":{"query":"widget","path_prefix":"docs","limit":5}}}`, "lexical"},
+		{`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_exact","arguments":{"query":"ID","path_prefix":"docs","case_sensitive":true,"limit":2,"all":true}}}`, "exact"},
+		{`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"docs_structure","arguments":{"path":"docs/guide.md"}}}`, "structure"},
+		{`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"docs_related","arguments":{"path":"docs/guide.md","depth":2}}}`, "related"},
+	}
+	for _, c := range cases {
+		_ = runMCP(t, q, c.line+"\n")
+		if q.last.Op != c.op || q.last.Root != "/tmp/default-root" {
+			t.Fatalf("case %s request = %+v", c.op, q.last)
+		}
+	}
+	_ = runMCP(t, q, cases[1].line+"\n")
+	if !q.last.CaseSensitive || !q.last.All || q.last.Limit != 2 || q.last.Query != "ID" || q.last.PathPrefix != "docs" {
+		t.Fatalf("exact request = %+v", q.last)
+	}
+	_ = runMCP(t, q, cases[3].line+"\n")
+	if q.last.Symbol != "docs/guide.md" || q.last.Depth != 2 {
+		t.Fatalf("related request = %+v", q.last)
 	}
 }

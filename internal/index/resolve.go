@@ -8,6 +8,7 @@ package index
 
 import (
 	"fmt"
+	"net/url"
 	"path"
 	"sort"
 	"strings"
@@ -39,6 +40,7 @@ type resolver struct {
 	fileImports       map[string][]string                     // file -> target files
 	importAliasToFile map[string]map[string]string            // file -> alias -> target file
 	moduleNode        map[string]string                       // module path -> node ID
+	headingBySlug     map[string]map[string]string            // file -> slug -> heading node ID
 }
 
 func newResolver(root, modulePath string, files map[string]FileEntry) *resolver {
@@ -61,6 +63,7 @@ func newResolver(root, modulePath string, files map[string]FileEntry) *resolver 
 		fileImports:       map[string][]string{},
 		importAliasToFile: map[string]map[string]string{},
 		moduleNode:        map[string]string{},
+		headingBySlug:     map[string]map[string]string{},
 	}
 }
 
@@ -140,6 +143,34 @@ func resolveGraph(root, modulePath string, files map[string]FileEntry) graph.Gra
 		if ex.Language == "gomod" && ex.Package != "" {
 			modID := r.ensureModuleNode(ex.Package)
 			r.addEdge(graph.Edge{Source: fileID, Target: modID, Relation: "defines", File: rel, Line: 1})
+		}
+		if ex.Doc != nil && len(ex.Doc.Headings) > 0 {
+			lineToID := map[int]string{}
+			if r.headingBySlug[rel] == nil {
+				r.headingBySlug[rel] = map[string]string{}
+			}
+			for _, h := range ex.Doc.Headings {
+				hid := fmt.Sprintf("heading:%s#L%d", rel, h.Line)
+				r.addNode(graph.Node{
+					ID: hid, Label: h.Title, Kind: "heading", File: rel, Line: h.Line,
+					Language: ex.Language, Level: h.Level,
+				})
+				r.addEdge(graph.Edge{Source: fileID, Target: hid, Relation: "contains", File: rel, Line: h.Line})
+				lineToID[h.Line] = hid
+				if h.Slug != "" {
+					r.headingBySlug[rel][h.Slug] = hid
+				}
+			}
+			for _, h := range ex.Doc.Headings {
+				if h.ParentLine > 0 {
+					if pid := lineToID[h.ParentLine]; pid != "" {
+						hid := lineToID[h.Line]
+						if hid != "" {
+							r.addEdge(graph.Edge{Source: pid, Target: hid, Relation: "contains", File: rel, Line: h.Line})
+						}
+					}
+				}
+			}
 		}
 		for _, decl := range ex.Decls {
 			if decl.Name == "" {
@@ -278,6 +309,21 @@ func resolveGraph(root, modulePath string, files map[string]FileEntry) graph.Gra
 		}
 	}
 
+	// 3b. Document links between files and headings.
+	for _, rel := range paths {
+		ex := files[rel].Extraction
+		if ex.Doc == nil {
+			continue
+		}
+		fileID := "file:" + rel
+		for _, link := range ex.Doc.Links {
+			targetID := r.resolveDocLink(rel, link.Target)
+			if targetID != "" {
+				r.addEdge(graph.Edge{Source: fileID, Target: targetID, Relation: "links", File: rel, Line: link.Line})
+			}
+		}
+	}
+
 	// 4. Method edges from owner types/classes to methods.
 	for _, rel := range paths {
 		ex := files[rel].Extraction
@@ -362,6 +408,71 @@ func resolveGraph(root, modulePath string, files map[string]FileEntry) graph.Gra
 		return a.Line < b.Line
 	})
 	return graph.Graph{Nodes: nodes, Edges: edges}
+}
+
+func (r *resolver) resolveDocLink(rel, raw string) string {
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		return ""
+	}
+	lower := strings.ToLower(target)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") || strings.HasPrefix(lower, "tel:") || strings.HasPrefix(lower, "//") {
+		return ""
+	}
+	anchor := ""
+	if idx := strings.Index(target, "#"); idx >= 0 {
+		anchor = target[idx+1:]
+		target = target[:idx]
+	}
+	if idx := strings.Index(target, "?"); idx >= 0 {
+		target = target[:idx]
+	}
+	if unescaped, err := url.PathUnescape(target); err == nil {
+		target = unescaped
+	}
+	if unescaped, err := url.PathUnescape(anchor); err == nil {
+		anchor = unescaped
+	}
+	dir := path.Dir(rel)
+	if dir == "." {
+		dir = ""
+	}
+	targetRel := ""
+	if target == "" {
+		targetRel = rel
+	} else {
+		var candidate string
+		if strings.HasPrefix(target, "/") {
+			candidate = path.Clean(strings.TrimPrefix(target, "/"))
+		} else {
+			candidate = path.Clean(path.Join(dir, target))
+		}
+		if _, ok := r.files[candidate]; ok {
+			targetRel = candidate
+		} else if _, ok := r.files[path.Join(candidate, "README.md")]; ok {
+			targetRel = path.Join(candidate, "README.md")
+		} else if _, ok := r.files[path.Join(candidate, "index.md")]; ok {
+			targetRel = path.Join(candidate, "index.md")
+		} else if strings.HasSuffix(target, "/") {
+			if _, ok := r.files[path.Join(candidate, "README.md")]; ok {
+				targetRel = path.Join(candidate, "README.md")
+			}
+		}
+	}
+	if targetRel == "" {
+		return ""
+	}
+	if anchor != "" {
+		if m := r.headingBySlug[targetRel]; m != nil {
+			if id := m[strings.ToLower(anchor)]; id != "" {
+				return id
+			}
+			if id := m[slugify(anchor)]; id != "" {
+				return id
+			}
+		}
+	}
+	return "file:" + targetRel
 }
 
 func (r *resolver) ensureExternalNode(lang, name string) string {

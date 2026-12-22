@@ -61,7 +61,7 @@ MCP queries.
 The graph contains nodes and directed edges with provenance:
 
 - Node fields: stable ID, label, kind, relative file, line, package/module,
-  language, callable flag.
+  language, callable flag, heading level.
 - Edge fields: source, target, relation, source file, source line, confidence.
 
 Relations in Phase 1:
@@ -72,6 +72,7 @@ Relations in Phase 1:
 - `contains` / `defines` — structural ownership
 - `method` — type/class to method
 - `depends_on` — module dependency
+- `links` — document-to-document or document-to-heading link
 
 Built-in extractors:
 
@@ -88,6 +89,9 @@ Built-in extractors:
 - **SQL** — procedures/functions/tables/views/triggers, calls, and table
   references.
 - **Go module files** — module declaration and `require` dependencies.
+- **Markdown/MDX** — heading hierarchy, fenced-code-aware heading/link parsing,
+  relative file and `#anchor` link resolution, and heading-aware chunks.
+- **Plain text** — line-range chunks for lexical and exact search.
 - **Other supported source files** — file node plus generic extraction.
 
 Every indexed file gets a file node. Symbol nodes get stable file-qualified IDs
@@ -108,6 +112,12 @@ maps. It supports:
 - `explain <symbol>` — node details plus incoming and outgoing edges.
 - `path <from> <to>` — shortest undirected path between two nodes.
 - `status` — index metadata and staleness information.
+- `lexical <query>` — BM25 search over heading-aware document chunks.
+- `exact <query>` — literal substring search with path, line, column, match, and
+  snippet; supports case sensitivity, path-prefix filters, limits, and all
+  occurrences for restatement checks.
+- `structure <path>` — document headings plus outgoing and incoming links.
+- `related <path>` — linked documents in either direction.
 
 Symbol resolution accepts node ID, exact label, bare callable name (with or
 without trailing `()`), file path, and unique substring. Ambiguous queries fail
@@ -130,6 +140,10 @@ and edge provenance.
   - `code_graph_explain`
   - `code_graph_path`
   - `code_graph_status`
+  - `search_lexical`
+  - `search_exact`
+  - `docs_structure`
+  - `docs_related`
 - Tool arguments include an optional worktree override; otherwise the bound
   worktree is used. Tool results are structured JSON text content with
   provenance.
@@ -149,19 +163,32 @@ and edge provenance.
 
 ### 6. Phase 1 non-goals
 
-- Lexical full-text search, semantic/vector search, reranking, and document
-  structure links.
+- Semantic/vector search and reranking.
 - Provider plugin loading and repository-specific query providers.
 - Automatic integration into any consuming repository's worktree preparation.
 - Automatic background watching or index refresh on query.
 - Cross-repository merged graphs.
 
-## Phase 2 — lexical, document structure, and provider plugins
+## Phase 2 — lexical, exact, and document structure (implemented)
 
-- Add heading-aware document chunks and a lexical index (exact identifiers,
-  phrase search, trigram/substring, restatement search).
-- Add deterministic document links: markdown links, file paths, symbol mentions,
-  and heading hierarchy.
+Implemented in the current tree:
+
+- Heading-aware chunks for Markdown/MDX and plain text, stored per file and
+  refreshed incrementally with the rest of the index.
+- BM25 lexical search with identifier/camel-case tokenization, path-prefix
+  filters, snippets, and ranked chunk results.
+- Literal exact substring search with line/column hits, snippets, case
+  sensitivity, path-prefix filters, limits, and an all-occurrences mode for
+  restatement discovery.
+- Deterministic document structure: heading nodes and hierarchy edges, internal
+  link edges, `#anchor` heading resolution, document outlines, incoming and
+  outgoing links, and bidirectional related-document traversal.
+- CLI and MCP tools for lexical search, exact search, document structure, and
+  related documents.
+- Index schema version 2; older indexes report that rebuild is required.
+
+Remaining for Phase 2:
+
 - Define a versioned repository-local provider manifest and subprocess protocol
   so repository-specific deterministic tools can register namespaced MCP tools.
 - Add provider result caching keyed by worktree commit, config hash, and

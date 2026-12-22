@@ -31,6 +31,7 @@ func TestDaemonQueryAndReload(t *testing.T) {
 		}
 	}
 	write("a.go", "package a\n\nfunc A() { B() }\nfunc B() {}\n")
+	write("doc.md", "# Doc\n\nDocumentation mentions func usage.\n")
 	if _, err := index.Build(index.Options{Home: home, Root: root}); err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +80,35 @@ func TestDaemonQueryAndReload(t *testing.T) {
 	}
 	if len(res.Hits) != 2 {
 		t.Fatalf("reloaded callers = %+v", res.Hits)
+	}
+	// Lexical, exact, and document-structure operations are served.
+	raw, err = client.Do(ctx, Request{Op: "lexical", Root: root, Query: "func"})
+	if err != nil {
+		t.Fatalf("lexical: %v", err)
+	}
+	var lex index.LexicalResult
+	if err := json.Unmarshal(raw, &lex); err != nil || len(lex.Hits) == 0 {
+		t.Fatalf("lexical result = %+v err=%v", lex, err)
+	}
+	raw, err = client.Do(ctx, Request{Op: "exact", Root: root, Query: "Documentation"})
+	if err != nil {
+		t.Fatalf("exact: %v", err)
+	}
+	var ex index.ExactResult
+	if err := json.Unmarshal(raw, &ex); err != nil || ex.Total == 0 {
+		t.Fatalf("exact result = %+v err=%v", ex, err)
+	}
+	raw, err = client.Do(ctx, Request{Op: "structure", Root: root, Symbol: "doc.md"})
+	if err != nil {
+		t.Fatalf("structure: %v", err)
+	}
+	var st index.DocStructure
+	if err := json.Unmarshal(raw, &st); err != nil || st.File.File != "doc.md" || len(st.Headings) != 1 {
+		t.Fatalf("structure result = %+v err=%v", st, err)
+	}
+	raw, err = client.Do(ctx, Request{Op: "related", Root: root, Symbol: "doc.md"})
+	if err != nil {
+		t.Fatalf("related: %v", err)
 	}
 	// Missing index returns a classified error.
 	other := t.TempDir()

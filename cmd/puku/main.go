@@ -53,8 +53,14 @@ func run(args []string) error {
 		return runIndex(args[1:])
 	case "query":
 		return runQuery(args[1:])
-	case "affected", "callers", "callees", "references", "symbol", "explain", "path", "status":
+	case "affected", "callers", "callees", "references", "symbol", "explain", "path", "status",
+		"lexical", "exact", "structure", "related":
 		return runQuery(args)
+	case "docs":
+		if len(args) < 2 {
+			return errors.New("docs requires a subcommand: structure or related")
+		}
+		return runQuery(append([]string{args[1]}, args[2:]...))
 	case "daemon":
 		return runDaemon(args[1:])
 	case "mcp":
@@ -81,11 +87,18 @@ Commands:
   query explain <symbol>   Show node details and incident edges
   query path <from> <to>   Shortest undirected path
   query status [path]      Report index status
+  query lexical <query>    BM25 lexical search over document chunks
+  query exact <query>      Literal substring search with line/column hits
+  query structure <path>   Document headings and outgoing/incoming links
+  query related <path>     Documents linked in either direction
+  docs structure <path>    Alias for query structure
+  docs related <path>      Alias for query related
   daemon                   Run the local query daemon
   mcp                      Run the stdio MCP server
   version                  Print version information
 
-Query flags: --json, --home DIR, --root PATH, --depth N, --relation R (repeatable), --limit N
+Query flags: --json, --home DIR, --root PATH, --depth N, --relation R (repeatable), --limit N,
+             --path-prefix DIR, --case-sensitive, --all
 Index flags: --json, --home DIR
 `)
 }
@@ -181,6 +194,7 @@ func runIndex(args []string) error {
 		fmt.Printf("  index: %s\n", stats.IndexPath)
 		fmt.Printf("  files: %d (added %d, changed %d, removed %d, unchanged %d)\n", stats.Files, stats.Added, stats.Changed, stats.Removed, stats.Unchanged)
 		fmt.Printf("  graph: %d nodes, %d edges\n", stats.Nodes, stats.Edges)
+		fmt.Printf("  docs: %d files, %d chunks\n", stats.Docs, stats.Chunks)
 		if stats.Warnings > 0 {
 			fmt.Printf("  warnings: %d\n", stats.Warnings)
 		}
@@ -211,7 +225,10 @@ func runQuery(args []string) error {
 	rootFlag := fs.String("root", "", "repository/worktree root")
 	worktreeFlag := fs.String("worktree", "", "repository/worktree root")
 	depth := fs.Int("depth", 0, "traversal depth")
-	limit := fs.Int("limit", 50, "maximum symbol matches")
+	limit := fs.Int("limit", 0, "maximum results")
+	pathPrefix := fs.String("path-prefix", "", "document path prefix filter")
+	caseSensitive := fs.Bool("case-sensitive", false, "case-sensitive exact search")
+	all := fs.Bool("all", false, "return all exact occurrences")
 	var rels stringList
 	fs.Var(&rels, "relation", "relation filter (repeatable)")
 	pos, err := parseInterspersed(fs, args[1:])
@@ -335,6 +352,42 @@ func runQuery(args []string) error {
 			return writeJSON(res)
 		}
 		printPath(res)
+	case "lexical":
+		res := eng.SearchLexical(pos[0], index.LexicalOptions{PathPrefix: *pathPrefix, Limit: *limit})
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		printLexical(res)
+	case "exact":
+		res := eng.SearchExact(pos[0], index.ExactOptions{
+			PathPrefix: *pathPrefix, CaseSensitive: *caseSensitive, Limit: *limit, All: *all,
+		})
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		printExact(res)
+	case "structure":
+		res, err := eng.Structure(pos[0])
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		printStructure(res)
+	case "related":
+		d := *depth
+		if d == 0 {
+			d = 1
+		}
+		res, err := eng.Related(pos[0], d)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		printNeighbor("Related docs for", res)
 	default:
 		return fmt.Errorf("unknown query subcommand %q", sub)
 	}
@@ -358,6 +411,8 @@ func printStatus(st index.StatusInfo) {
 	fmt.Printf("files: %d\n", st.Files)
 	fmt.Printf("nodes: %d\n", st.Nodes)
 	fmt.Printf("edges: %d\n", st.Edges)
+	fmt.Printf("docs: %d\n", st.Docs)
+	fmt.Printf("chunks: %d\n", st.Chunks)
 	if st.Warnings > 0 {
 		fmt.Printf("warnings: %d\n", st.Warnings)
 	}
@@ -422,6 +477,76 @@ func printPath(res index.PathResult) {
 			continue
 		}
 		fmt.Printf("  --[%s]--> %s\n", step.Relation, step.Node.Label)
+	}
+}
+
+func printLexical(res index.LexicalResult) {
+	fmt.Printf("Lexical matches for %q (terms: %s)\n", res.Query, strings.Join(res.Terms, ", "))
+	if len(res.Hits) == 0 {
+		fmt.Println("No matches found.")
+		return
+	}
+	fmt.Printf("Total chunks: %d\n", res.Total)
+	for _, h := range res.Hits {
+		loc := fmt.Sprintf("%s:L%d-L%d", h.Path, h.LineStart, h.LineEnd)
+		if h.Heading != "" {
+			loc += " [" + strings.Join(h.HeadingPath, " > ") + "]"
+		}
+		fmt.Printf("- %.4f %s\n  %s\n", h.Score, loc, h.Snippet)
+	}
+}
+
+func printExact(res index.ExactResult) {
+	fmt.Printf("Exact matches for %q\n", res.Query)
+	if len(res.Hits) == 0 {
+		fmt.Println("No matches found.")
+		return
+	}
+	fmt.Printf("Total: %d\n", res.Total)
+	for _, h := range res.Hits {
+		loc := fmt.Sprintf("%s:L%d:C%d", h.Path, h.Line, h.Column)
+		if h.Heading != "" {
+			loc += " [" + strings.Join(h.HeadingPath, " > ") + "]"
+		}
+		fmt.Printf("- %s\n  %s\n", loc, h.Snippet)
+	}
+	if res.Truncated {
+		fmt.Println("Results truncated; use --all or a higher --limit.")
+	}
+}
+
+func printStructure(res index.DocStructure) {
+	fmt.Printf("Document structure for %s\n", res.File.File)
+	if res.File.ID == "" {
+		fmt.Printf("file: %s\n", res.File.File)
+	}
+	if len(res.Headings) == 0 {
+		fmt.Println("Headings: none")
+	} else {
+		fmt.Println("Headings:")
+		for _, h := range res.Headings {
+			indent := ""
+			if h.Level > 1 {
+				indent = strings.Repeat("  ", h.Level-1)
+			}
+			fmt.Printf("- %s%s (L%d)\n", indent, h.Title, h.Line)
+		}
+	}
+	if len(res.OutgoingLinks) == 0 {
+		fmt.Println("Outgoing links: none")
+	} else {
+		fmt.Println("Outgoing links:")
+		for _, l := range res.OutgoingLinks {
+			fmt.Printf("- %s [%s] L%d\n", l.TargetLabel, l.Relation, l.Line)
+		}
+	}
+	if len(res.IncomingLinks) == 0 {
+		fmt.Println("Incoming links: none")
+	} else {
+		fmt.Println("Incoming links:")
+		for _, l := range res.IncomingLinks {
+			fmt.Printf("- %s [%s] L%d\n", l.TargetLabel, l.Relation, l.Line)
+		}
 	}
 }
 

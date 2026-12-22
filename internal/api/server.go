@@ -131,6 +131,21 @@ func (s *Server) execute(req Request) (any, error) {
 		return eng.Explain(req.Symbol)
 	case "path":
 		return eng.Path(req.From, req.To)
+	case "lexical":
+		return eng.SearchLexical(req.Query, index.LexicalOptions{PathPrefix: req.PathPrefix, Limit: req.Limit}), nil
+	case "exact":
+		return eng.SearchExact(req.Query, index.ExactOptions{
+			PathPrefix: req.PathPrefix, CaseSensitive: req.CaseSensitive,
+			Limit: req.Limit, All: req.All,
+		}), nil
+	case "structure":
+		return eng.Structure(req.Symbol)
+	case "related":
+		depth := req.Depth
+		if depth == 0 {
+			depth = 1
+		}
+		return eng.Related(req.Symbol, depth)
 	default:
 		return nil, fmt.Errorf("unknown op %q", req.Op)
 	}

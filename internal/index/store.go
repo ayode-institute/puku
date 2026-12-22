@@ -41,6 +41,35 @@ func withLock(dir string, fn func() error) error {
 	return fn()
 }
 
+func collectChunks(files map[string]FileEntry) []DocChunk {
+	var chunks []DocChunk
+	for _, ent := range files {
+		if ent.Extraction.Doc != nil {
+			chunks = append(chunks, ent.Extraction.Doc.Chunks...)
+		}
+	}
+	sort.Slice(chunks, func(i, j int) bool {
+		if chunks[i].Path != chunks[j].Path {
+			return chunks[i].Path < chunks[j].Path
+		}
+		if chunks[i].LineStart != chunks[j].LineStart {
+			return chunks[i].LineStart < chunks[j].LineStart
+		}
+		return chunks[i].ID < chunks[j].ID
+	})
+	return chunks
+}
+
+func countDocs(files map[string]FileEntry) int {
+	n := 0
+	for _, ent := range files {
+		if ent.Extraction.Doc != nil {
+			n++
+		}
+	}
+	return n
+}
+
 func workerCount(n int) int {
 	if n < 1 {
 		return 1
@@ -250,6 +279,7 @@ func Refresh(opts Options) (UpdateStats, error) {
 		idx.Root = root
 		idx.ModulePath = parseModulePath(root)
 		idx.Graph = resolveGraph(root, idx.ModulePath, idx.Files)
+		idx.Chunks = collectChunks(idx.Files)
 		idx.SchemaVersion = SchemaVersion
 		idx.BuiltAt = time.Now().UTC()
 		idx.BuiltAtCommit, idx.Dirty = gitInfo(root)
@@ -260,6 +290,7 @@ func Refresh(opts Options) (UpdateStats, error) {
 			Root: root, IndexPath: IndexPath(home, root), Files: len(idx.Files),
 			Added: added, Changed: changed, Removed: removed, Unchanged: unchanged,
 			Nodes: len(idx.Graph.Nodes), Edges: len(idx.Graph.Edges),
+			Docs: countDocs(idx.Files), Chunks: len(idx.Chunks),
 			Warnings: len(idx.Warnings), Mode: "refresh",
 		}
 		return nil
@@ -318,12 +349,14 @@ func buildLocked(home, root string) (UpdateStats, error) {
 		Warnings:      warnings,
 		Graph:         resolveGraph(root, modulePath, files),
 	}
+	idx.Chunks = collectChunks(idx.Files)
 	if err := SaveIndex(home, root, idx); err != nil {
 		return UpdateStats{}, err
 	}
 	return UpdateStats{
 		Root: root, IndexPath: IndexPath(home, root), Files: len(idx.Files),
 		Added: len(idx.Files), Nodes: len(idx.Graph.Nodes), Edges: len(idx.Graph.Edges),
+		Docs: countDocs(idx.Files), Chunks: len(idx.Chunks),
 		Warnings: len(idx.Warnings), Mode: "build",
 	}, nil
 }
@@ -441,6 +474,8 @@ func Status(opts Options) (StatusInfo, error) {
 	st.Files = len(idx.Files)
 	st.Nodes = len(idx.Graph.Nodes)
 	st.Edges = len(idx.Graph.Edges)
+	st.Docs = countDocs(idx.Files)
+	st.Chunks = len(idx.Chunks)
 	st.Warnings = len(idx.Warnings)
 	if idx.SchemaVersion != SchemaVersion {
 		st.Stale = true

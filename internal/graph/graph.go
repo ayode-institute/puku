@@ -17,6 +17,7 @@ type Node struct {
 	Package  string `json:"package,omitempty"`
 	Language string `json:"language,omitempty"`
 	Callable bool   `json:"callable,omitempty"`
+	Level    int    `json:"level,omitempty"`
 }
 
 // Edge is one directed relation between two nodes.

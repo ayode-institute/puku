@@ -134,6 +134,10 @@ func languageFor(path string) (string, bool) {
 		return "lua", true
 	case ".php":
 		return "php", true
+	case ".md", ".markdown", ".mdx":
+		return "markdown", true
+	case ".txt":
+		return "text", true
 	default:
 		return "", false
 	}
@@ -238,6 +242,10 @@ func extractFile(rel string, src []byte) (Extraction, error) {
 		return extractGoMod(rel, src), nil
 	case "lua", "php":
 		return extractGeneric(rel, src, lang), nil
+	case "markdown":
+		return extractMarkdown(rel, src), nil
+	case "text":
+		return extractText(rel, src), nil
 	default:
 		return Extraction{Language: lang}, nil
 	}

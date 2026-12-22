@@ -14,7 +14,7 @@ import (
 	"github.com/ayode-institute/puku/internal/graph"
 )
 
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 var (
 	ErrIndexExists = errors.New("index already exists")
@@ -58,6 +58,42 @@ type RawRef struct {
 	Line         int    `json:"line,omitempty"`
 }
 
+// DocHeading is one Markdown heading.
+type DocHeading struct {
+	Title      string   `json:"title"`
+	Level      int      `json:"level"`
+	Line       int      `json:"line"`
+	Slug       string   `json:"slug"`
+	ParentLine int      `json:"parent_line,omitempty"`
+	Path       []string `json:"path,omitempty"`
+}
+
+// DocLink is one Markdown link occurrence.
+type DocLink struct {
+	Target      string `json:"target"`
+	Text        string `json:"text,omitempty"`
+	Line        int    `json:"line,omitempty"`
+	HeadingLine int    `json:"heading_line,omitempty"`
+}
+
+// DocChunk is one heading-aware searchable text chunk.
+type DocChunk struct {
+	ID          string   `json:"id"`
+	Path        string   `json:"path"`
+	Heading     string   `json:"heading,omitempty"`
+	HeadingPath []string `json:"heading_path,omitempty"`
+	LineStart   int      `json:"line_start"`
+	LineEnd     int      `json:"line_end"`
+	Text        string   `json:"text"`
+}
+
+// DocInfo is the document extraction for one file.
+type DocInfo struct {
+	Headings []DocHeading `json:"headings,omitempty"`
+	Links    []DocLink    `json:"links,omitempty"`
+	Chunks   []DocChunk   `json:"chunks,omitempty"`
+}
+
 // Extraction is the per-file language extraction result stored for refresh.
 type Extraction struct {
 	Language string      `json:"language"`
@@ -66,6 +102,7 @@ type Extraction struct {
 	Decls    []RawDecl   `json:"decls,omitempty"`
 	Calls    []RawCall   `json:"calls,omitempty"`
 	Refs     []RawRef    `json:"refs,omitempty"`
+	Doc      *DocInfo    `json:"doc,omitempty"`
 }
 
 // FileEntry stores one file's content hash and extraction.
@@ -85,6 +122,7 @@ type Index struct {
 	ModulePath    string               `json:"module_path,omitempty"`
 	Files         map[string]FileEntry `json:"files"`
 	Graph         graph.Graph          `json:"graph"`
+	Chunks        []DocChunk           `json:"chunks,omitempty"`
 	Warnings      []string             `json:"warnings,omitempty"`
 }
 
@@ -99,6 +137,8 @@ type UpdateStats struct {
 	Unchanged int    `json:"unchanged"`
 	Nodes     int    `json:"nodes"`
 	Edges     int    `json:"edges"`
+	Docs      int    `json:"docs"`
+	Chunks    int    `json:"chunks"`
 	Warnings  int    `json:"warnings"`
 	Mode      string `json:"mode"`
 }
@@ -117,6 +157,8 @@ type StatusInfo struct {
 	Files         int    `json:"files,omitempty"`
 	Nodes         int    `json:"nodes,omitempty"`
 	Edges         int    `json:"edges,omitempty"`
+	Docs          int    `json:"docs,omitempty"`
+	Chunks        int    `json:"chunks,omitempty"`
 	Warnings      int    `json:"warnings,omitempty"`
 }
 
@@ -181,4 +223,86 @@ type PathResult struct {
 type Options struct {
 	Home string
 	Root string
+}
+
+// ExactOptions controls literal substring search.
+type ExactOptions struct {
+	PathPrefix    string `json:"path_prefix,omitempty"`
+	CaseSensitive bool   `json:"case_sensitive,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	All           bool   `json:"all,omitempty"`
+}
+
+// ExactHit is one literal occurrence.
+type ExactHit struct {
+	Path        string   `json:"path"`
+	Heading     string   `json:"heading,omitempty"`
+	HeadingPath []string `json:"heading_path,omitempty"`
+	Line        int      `json:"line"`
+	Column      int      `json:"column"`
+	Match       string   `json:"match"`
+	Snippet     string   `json:"snippet"`
+	ChunkID     string   `json:"chunk_id,omitempty"`
+}
+
+// ExactResult is literal search output.
+type ExactResult struct {
+	Query         string     `json:"query"`
+	CaseSensitive bool       `json:"case_sensitive"`
+	Total         int        `json:"total"`
+	Truncated     bool       `json:"truncated,omitempty"`
+	Hits          []ExactHit `json:"hits"`
+}
+
+// LexicalOptions controls BM25 lexical search.
+type LexicalOptions struct {
+	PathPrefix string `json:"path_prefix,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
+}
+
+// LexicalHit is one ranked chunk match.
+type LexicalHit struct {
+	Path        string   `json:"path"`
+	Heading     string   `json:"heading,omitempty"`
+	HeadingPath []string `json:"heading_path,omitempty"`
+	LineStart   int      `json:"line_start"`
+	LineEnd     int      `json:"line_end"`
+	Score       float64  `json:"score"`
+	Snippet     string   `json:"snippet"`
+	ChunkID     string   `json:"chunk_id,omitempty"`
+}
+
+// LexicalResult is lexical search output.
+type LexicalResult struct {
+	Query string       `json:"query"`
+	Terms []string     `json:"terms"`
+	Total int          `json:"total"`
+	Hits  []LexicalHit `json:"hits"`
+}
+
+// HeadingInfo describes one heading in a document outline.
+type HeadingInfo struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Level int    `json:"level,omitempty"`
+	Line  int    `json:"line,omitempty"`
+}
+
+// DocLinkInfo describes one outgoing or incoming document link.
+type DocLinkInfo struct {
+	TargetID    string `json:"target_id"`
+	TargetLabel string `json:"target_label"`
+	TargetFile  string `json:"target_file,omitempty"`
+	Relation    string `json:"relation"`
+	Line        int    `json:"line,omitempty"`
+	Direction   string `json:"direction,omitempty"`
+}
+
+// DocStructure describes a document's headings and link relationships.
+type DocStructure struct {
+	Query         string        `json:"query"`
+	File          graph.Node    `json:"file"`
+	Headings      []HeadingInfo `json:"headings"`
+	OutgoingLinks []DocLinkInfo `json:"outgoing_links"`
+	IncomingLinks []DocLinkInfo `json:"incoming_links"`
 }

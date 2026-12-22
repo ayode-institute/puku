@@ -163,6 +163,18 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, 
 		}
 		return 0
 	}
+	boolVal := func(key string) bool {
+		if v, ok := args[key].(bool); ok {
+			return v
+		}
+		return false
+	}
+	pathOrSymbol := func() string {
+		if v := str("path"); v != "" {
+			return v
+		}
+		return str("symbol")
+	}
 	var rels []string
 	if arr, ok := args["relations"].([]any); ok {
 		for _, v := range arr {
@@ -188,6 +200,15 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, 
 		req.Op, req.From, req.To = "path", str("from"), str("to")
 	case "code_graph_status":
 		req.Op = "status"
+	case "search_lexical":
+		req.Op, req.Query, req.PathPrefix, req.Limit = "lexical", str("query"), str("path_prefix"), intVal("limit")
+	case "search_exact":
+		req.Op, req.Query, req.PathPrefix = "exact", str("query"), str("path_prefix")
+		req.CaseSensitive, req.Limit, req.All = boolVal("case_sensitive"), intVal("limit"), boolVal("all")
+	case "docs_structure":
+		req.Op, req.Symbol = "structure", pathOrSymbol()
+	case "docs_related":
+		req.Op, req.Symbol, req.Depth = "related", pathOrSymbol(), intVal("depth")
 	default:
 		return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
 	}
@@ -322,6 +343,65 @@ func toolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"worktree": worktree,
 				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "search_lexical",
+			"description": "Rank document chunks with BM25 lexical search over headings and text.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":       map[string]any{"type": "string", "description": "Natural-language or keyword query."},
+					"path_prefix": map[string]any{"type": "string", "description": "Optional path prefix filter."},
+					"limit":       map[string]any{"type": "integer", "minimum": 1, "description": "Maximum hits (default 10)."},
+					"worktree":    worktree,
+				},
+				"required":             []string{"query"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "search_exact",
+			"description": "Find literal substring occurrences, with path, line, column, and snippet; use all to find every restatement.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":          map[string]any{"type": "string", "description": "Literal text or identifier to find."},
+					"path_prefix":    map[string]any{"type": "string", "description": "Optional path prefix filter."},
+					"case_sensitive": map[string]any{"type": "boolean", "description": "Match case exactly (default false)."},
+					"limit":          map[string]any{"type": "integer", "minimum": 1, "description": "Maximum hits (default 50)."},
+					"all":            map[string]any{"type": "boolean", "description": "Return all occurrences up to the safety cap."},
+					"worktree":       worktree,
+				},
+				"required":             []string{"query"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "docs_structure",
+			"description": "Return a document's headings and its outgoing and incoming links.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":     map[string]any{"type": "string", "description": "File path or document node query."},
+					"worktree": worktree,
+				},
+				"required":             []string{"path"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "docs_related",
+			"description": "Find documents linked to a document or heading in either direction.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":     map[string]any{"type": "string", "description": "File path, heading, or node query."},
+					"depth":    map[string]any{"type": "integer", "minimum": 1, "description": "Traversal depth (default 1)."},
+					"worktree": worktree,
+				},
+				"required":             []string{"path"},
 				"additionalProperties": false,
 			},
 		},
