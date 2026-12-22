@@ -118,7 +118,6 @@ puku query references <symbol> [--depth N]
 puku query symbol    <query>  [--limit N]
 puku query explain   <symbol>
 puku query path      <from> <to>
-puku query status    [path]
 puku query lexical   <query> [--path-prefix DIR] [--limit N]
 puku query exact     <query> [--path-prefix DIR] [--case-sensitive] [--limit N] [--all]
 puku query structure <path>
@@ -128,9 +127,10 @@ puku query hybrid    <query> [--path-prefix DIR] [--limit N] [--candidate-limit 
 ```
 
 Top-level aliases `puku affected`, `puku callers`, `puku callees`,
-`puku references`, `puku symbol`, `puku explain`, `puku path`, `puku status`,
-`puku lexical`, `puku exact`, `puku structure`, `puku related`, `puku semantic`,
-`puku hybrid`, and `puku docs structure|related` are also accepted.
+`puku references`, `puku symbol`, `puku explain`, `puku path`, `puku lexical`,
+`puku exact`, `puku structure`, `puku related`, `puku semantic`, `puku hybrid`,
+and `puku docs structure|related` are also accepted. Index state uses the
+explicit `puku index status [path]` command.
 
 Query flags:
 
@@ -291,19 +291,50 @@ the MCP server exposes a `provider_status` tool for readiness/diagnostics.
 
 ## MCP server and daemon
 
-The daemon owns cached indexes and query execution. `puku mcp` is a thin stdio
-MCP server bound to one worktree; it forwards requests to the daemon and
-auto-starts a detached daemon when none is reachable.
+The daemon owns cached indexes, query execution, and repository-local provider
+processes. `puku mcp` is a thin per-session stdio MCP server bound to one
+worktree; it attaches to the running daemon and auto-starts one when none is
+reachable.
+
+Daemon lifecycle commands:
 
 ```sh
-puku daemon [--socket PATH] [--home DIR]
-puku mcp    [--worktree PATH] [--socket PATH] [--home DIR] [--no-autostart]
+puku daemon run       [--socket PATH] [--home DIR]
+puku daemon start     [--socket PATH] [--home DIR] [--json]
+puku daemon stop      [--socket PATH] [--home DIR] [--timeout SECONDS]
+puku daemon shutdown  [--socket PATH] [--home DIR] [--timeout SECONDS]
+puku daemon restart   [--socket PATH] [--home DIR] [--json]
+puku daemon status    [--socket PATH] [--home DIR] [--json]
+puku daemon logs      [--socket PATH] [--home DIR] [--lines N] [--follow]
 ```
 
+`daemon run` is the foreground process for service managers. `daemon start`
+and the MCP auto-start path use an exclusive start lock, then a detachable
+`daemon run` process acquires the lifetime PID lock (`<socket>.pid`, held with
+`flock`) before binding the socket. Concurrent starts therefore converge on one
+daemon. `daemon status` exits non-zero when the daemon is not running.
+
 Default socket: `$PUKU_SOCKET`, otherwise `$XDG_RUNTIME_DIR/puku/puku.sock`,
-otherwise `$PUKU_HOME/puku.sock`. The socket and its directory are created with
-user-only permissions. A daemon log is written under the cache home when the
-MCP server starts the daemon.
+otherwise `$PUKU_HOME/puku.sock`. Socket, PID, and log files use user-only
+permissions.
+
+Log layout:
+
+```text
+<cache-home>/logs/
+  daemon-<timestamp>-<pid>/
+    daemon.log
+    provider-<id>-<worktree-key>.log
+  mcp-<timestamp>-<pid>/
+    mcp.log
+```
+
+The daemon writes its lifecycle and errors to `daemon.log`; each repository-local
+provider subprocess writes stdout/stderr to `provider-<id>-<worktree-key>.log`
+in the active daemon log directory. Each MCP session writes to its own
+`mcp-<timestamp>-<pid>/mcp.log`; MCP stdout remains strictly JSON-RPC. Direct
+`puku provider ...` CLI invocations use
+`<cache-home>/providers/provider-<id>-<worktree-key>.log`.
 
 Example MCP client configuration:
 
@@ -348,7 +379,8 @@ edge provenance (file, line, relation).
 - Cache home: `$PUKU_HOME`, otherwise `$XDG_CACHE_HOME/puku`, otherwise
   `~/.cache/puku`.
 - One index directory per canonical worktree, keyed by a hash of its root.
-- Provider logs: `<cache-home>/providers/provider-<id>.log`.
+- Daemon/MCP logs: `<cache-home>/logs/daemon-<timestamp>-<pid>/` and
+  `<cache-home>/logs/mcp-<timestamp>-<pid>/`.
 - Index data is gzip-compressed JSON with a schema version (currently 3) and
   deterministic node/edge ordering. It stores code-graph nodes/edges, document
   and code chunks, headings, document-link edges, curation config, and embedding

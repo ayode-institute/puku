@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"sync"
 
@@ -32,12 +33,22 @@ type Server struct {
 	defaultRoot string
 	version     string
 	out         io.Writer
+	logger      *log.Logger
 	mu          sync.Mutex
 }
 
 // NewServer creates an MCP server bound to defaultRoot.
 func NewServer(q Querier, defaultRoot, version string) *Server {
 	return &Server{q: q, defaultRoot: defaultRoot, version: version}
+}
+
+// SetLogger sets the per-session MCP log writer.
+func (s *Server) SetLogger(l *log.Logger) { s.logger = l }
+
+func (s *Server) logf(format string, args ...any) {
+	if s.logger != nil {
+		s.logger.Printf(format, args...)
+	}
 }
 
 type rpcRequest struct {
@@ -94,6 +105,7 @@ func (s *Server) write(v any) error {
 func (s *Server) handleLine(ctx context.Context, line []byte) {
 	var req rpcRequest
 	if err := json.Unmarshal(line, &req); err != nil {
+		s.logf("mcp parse error: %v", err)
 		_ = s.write(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
 		return
 	}
@@ -148,6 +160,7 @@ func (s *Server) handleLine(ctx context.Context, line []byte) {
 			resp.Result = result
 		}
 	default:
+		s.logf("mcp method not found: %s", req.Method)
 		resp.Error = &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)}
 	}
 	_ = s.write(resp)
@@ -262,6 +275,7 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	result, err := s.q.Do(ctx, req)
 	if err != nil {
+		s.logf("mcp provider tool error tool=%s error=%v", params.Name, err)
 		return providerErrorResult(err), nil
 	}
 	return map[string]any{

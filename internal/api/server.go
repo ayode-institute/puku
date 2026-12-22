@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -37,9 +38,11 @@ type cachedProviderManager struct {
 
 // Server is the daemon HTTP-over-Unix-socket query server.
 type Server struct {
-	home  string
-	mu    sync.Mutex
-	cache map[string]*cachedEngine
+	home   string
+	logDir string
+	logger *log.Logger
+	mu     sync.Mutex
+	cache  map[string]*cachedEngine
 
 	provMu    sync.Mutex
 	providers map[string]*cachedProviderManager
@@ -47,10 +50,28 @@ type Server struct {
 
 // NewServer creates a daemon server using home as its cache root.
 func NewServer(home string) *Server {
+	return NewServerWithLogDir(home, "")
+}
+
+// NewServerWithLogDir creates a daemon server with provider logs under logDir.
+func NewServerWithLogDir(home, logDir string) *Server {
 	if home == "" {
 		home = index.Home()
 	}
-	return &Server{home: home, cache: map[string]*cachedEngine{}, providers: map[string]*cachedProviderManager{}}
+	return &Server{
+		home: home, logDir: logDir,
+		cache:     map[string]*cachedEngine{},
+		providers: map[string]*cachedProviderManager{},
+	}
+}
+
+// SetLogger sets the daemon logger.
+func (s *Server) SetLogger(l *log.Logger) { s.logger = l }
+
+func (s *Server) logf(format string, args ...any) {
+	if s.logger != nil {
+		s.logger.Printf(format, args...)
+	}
 }
 
 func (s *Server) providerManagerFor(root string) (*provider.Manager, error) {
@@ -75,7 +96,7 @@ func (s *Server) providerManagerFor(root string) (*provider.Manager, error) {
 	if c, ok := s.providers[resolved]; ok && c.manager != nil {
 		_ = c.manager.Close()
 	}
-	mgr, err := provider.NewManager(resolved, s.home)
+	mgr, err := provider.NewManagerWithLogDir(resolved, s.home, s.logDir)
 	if err != nil {
 		delete(s.providers, resolved)
 		return nil, err
@@ -138,6 +159,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, index.ErrAmbiguous) || errors.Is(err, index.ErrNotFound) || errors.Is(err, index.ErrNoIndex) {
 			status = http.StatusNotFound
 		}
+		s.logf("query op=%s root=%s error=%v", req.Op, req.Root, err)
 		writeJSON(w, status, Response{Error: err.Error(), Kind: ClassifyError(err)})
 		return
 	}

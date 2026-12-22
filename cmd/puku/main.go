@@ -13,13 +13,17 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ayode-institute/puku/internal/api"
+	"github.com/ayode-institute/puku/internal/daemon"
 	"github.com/ayode-institute/puku/internal/index"
 	"github.com/ayode-institute/puku/internal/mcp"
 	"github.com/ayode-institute/puku/internal/provider"
@@ -55,7 +59,7 @@ func run(args []string) error {
 		return runIndex(args[1:])
 	case "query":
 		return runQuery(args[1:])
-	case "affected", "callers", "callees", "references", "symbol", "explain", "path", "status",
+	case "affected", "callers", "callees", "references", "symbol", "explain", "path",
 		"lexical", "exact", "structure", "related", "semantic", "hybrid":
 		return runQuery(args)
 	case "docs":
@@ -90,7 +94,6 @@ Commands:
   query symbol <query>     Search symbols by name or path
   query explain <symbol>   Show node details and incident edges
   query path <from> <to>   Shortest undirected path
-  query status [path]      Report index status
   query lexical <query>    BM25 lexical search over document chunks
   query exact <query>      Literal substring search with line/column hits
   query structure <path>   Document headings and outgoing/incoming links
@@ -102,7 +105,12 @@ Commands:
   provider list [path]     List repository-local provider tools
   provider status [path]   Show provider readiness and errors
   provider call <tool> [json-args] [path]
-  daemon                   Run the local query daemon
+  daemon run               Run the daemon in the foreground
+  daemon start             Start the daemon detached
+  daemon stop|shutdown     Stop the daemon gracefully
+  daemon restart           Stop and start the daemon
+  daemon status            Show daemon health and metadata
+  daemon logs              Show or follow the daemon log
   mcp                      Run the stdio MCP server
   version                  Print version information
 
@@ -255,23 +263,8 @@ func runQuery(args []string) error {
 	} else if *worktreeFlag != "" {
 		root = *worktreeFlag
 	}
-	// Allow a trailing path for status only; query symbol positional args are
-	// the symbol/query itself.
-	if sub == "status" && len(pos) > 0 {
-		root = pos[0]
-	}
-	opts := index.Options{Home: *home, Root: root}
-	if sub == "status" {
-		st, err := index.Status(opts)
-		if err != nil {
-			return err
-		}
-		if *jsonOut {
-			return writeJSON(st)
-		}
-		printStatus(st)
-		return nil
-	}
+	// Query positional arguments are the symbol/query itself; index status
+	// uses the explicit "puku index status [path]" command.
 	if len(pos) == 0 {
 		return fmt.Errorf("query %s requires an argument", sub)
 	}
@@ -726,10 +719,18 @@ func runProvider(args []string) error {
 }
 
 func runDaemon(args []string) error {
-	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	if len(args) == 0 {
+		return errors.New("daemon requires a subcommand: run, start, stop, shutdown, restart, status, or logs")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("daemon "+sub, flag.ContinueOnError)
 	socket := fs.String("socket", "", "Unix socket path")
 	home := fs.String("home", "", "cache home")
-	if _, err := parseInterspersed(fs, args); err != nil {
+	jsonOut := fs.Bool("json", false, "emit JSON")
+	follow := fs.Bool("follow", false, "follow the daemon log")
+	lines := fs.Int("lines", 200, "number of log lines to show")
+	timeoutSec := fs.Int("timeout", 10, "stop timeout in seconds")
+	if _, err := parseInterspersed(fs, args[1:]); err != nil {
 		return err
 	}
 	h := *home
@@ -742,8 +743,150 @@ func runDaemon(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	srv := api.NewServer(h)
-	return srv.Serve(ctx, sock)
+	switch sub {
+	case "run":
+		return daemon.Run(ctx, daemon.RunOptions{Home: h, Socket: sock, Version: version})
+	case "start":
+		res, err := daemon.EnsureRunning(ctx, h, sock)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		if res.Started {
+			fmt.Printf("daemon started pid=%d socket=%s log_dir=%s\n", res.Status.PID, res.Status.Socket, res.Status.LogDir)
+		} else {
+			fmt.Printf("daemon already running pid=%d socket=%s log_dir=%s\n", res.Status.PID, res.Status.Socket, res.Status.LogDir)
+		}
+		return nil
+	case "stop", "shutdown":
+		before := daemon.StatusSnapshot(ctx, h, sock)
+		if err := daemon.Stop(ctx, h, sock, time.Duration(*timeoutSec)*time.Second); err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(daemon.StatusSnapshot(ctx, h, sock))
+		}
+		if before.Running {
+			fmt.Println("daemon stopped")
+		} else {
+			fmt.Println("daemon not running")
+		}
+		return nil
+	case "restart":
+		if err := daemon.Stop(ctx, h, sock, time.Duration(*timeoutSec)*time.Second); err != nil {
+			return err
+		}
+		res, err := daemon.EnsureRunning(ctx, h, sock)
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSON(res)
+		}
+		fmt.Printf("daemon restarted pid=%d socket=%s log_dir=%s\n", res.Status.PID, res.Status.Socket, res.Status.LogDir)
+		return nil
+	case "status":
+		st := daemon.StatusSnapshot(ctx, h, sock)
+		if *jsonOut {
+			if err := writeJSON(st); err != nil {
+				return err
+			}
+		} else {
+			printDaemonStatus(st)
+		}
+		if !st.Running {
+			return errors.New("daemon not running")
+		}
+		return nil
+	case "logs":
+		path, err := daemon.LatestDaemonLog(h, sock)
+		if err != nil {
+			return err
+		}
+		return tailLog(ctx, path, *lines, *follow)
+	default:
+		return fmt.Errorf("unknown daemon subcommand %q", sub)
+	}
+}
+
+func printDaemonStatus(st daemon.Status) {
+	fmt.Printf("running: %t\n", st.Running)
+	fmt.Printf("socket: %s\n", st.Socket)
+	fmt.Printf("home: %s\n", st.Home)
+	if st.PID > 0 {
+		fmt.Printf("pid: %d\n", st.PID)
+	}
+	if st.Version != "" {
+		fmt.Printf("version: %s\n", st.Version)
+	}
+	if st.StartedAt != "" {
+		fmt.Printf("started_at: %s\n", st.StartedAt)
+	}
+	if st.LogDir != "" {
+		fmt.Printf("log_dir: %s\n", st.LogDir)
+	}
+	if st.Stale {
+		fmt.Println("stale: true")
+	}
+	if st.Error != "" && !st.Running {
+		fmt.Printf("error: %s\n", st.Error)
+	}
+}
+
+func tailLog(ctx context.Context, path string, lines int, follow bool) error {
+	fmt.Println(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if lines > 0 {
+		parts := strings.Split(string(data), "\n")
+		if len(parts) > lines {
+			data = []byte(strings.Join(parts[len(parts)-lines:], "\n"))
+		}
+	}
+	if len(data) > 0 {
+		if _, err := os.Stdout.Write(data); err != nil {
+			return err
+		}
+		if data[len(data)-1] != '\n' {
+			fmt.Println()
+		}
+	}
+	if !follow {
+		return nil
+	}
+	offset := int64(0)
+	if info, err := os.Stat(path); err == nil {
+		offset = info.Size()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(250 * time.Millisecond):
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if info.Size() < offset {
+			offset = 0
+		}
+		if info.Size() > offset {
+			f, err := os.Open(path)
+			if err != nil {
+				continue
+			}
+			if _, err := f.Seek(offset, io.SeekStart); err == nil {
+				_, _ = io.Copy(os.Stdout, f)
+			}
+			offset = info.Size()
+			_ = f.Close()
+		}
+	}
 }
 
 func runMCP(args []string) error {
@@ -779,17 +922,45 @@ func runMCP(args []string) error {
 	if sock == "" {
 		sock = api.DefaultSocket(h)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if !*noStart {
-		if err := api.EnsureDaemon(ctx, sock, h, filepath.Join(h, "daemon.log")); err != nil {
-			return err
-		}
-	}
-	client, err := api.NewClient(sock)
+	logDir, err := daemon.NewMCPLogDir(h)
 	if err != nil {
 		return err
 	}
+	logFile, err := os.OpenFile(filepath.Join(logDir, "mcp.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	logger := log.New(logFile, "", log.LstdFlags|log.LUTC)
+	logger.Printf("mcp starting pid=%d version=%s worktree=%s socket=%s home=%s", os.Getpid(), version, resolved, sock, h)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if !*noStart {
+		res, err := daemon.EnsureRunning(ctx, h, sock)
+		if err != nil {
+			logger.Printf("daemon ensure failed: %v", err)
+			return err
+		}
+		if res.Started {
+			logger.Printf("daemon started pid=%d socket=%s log_dir=%s", res.Status.PID, res.Status.Socket, res.Status.LogDir)
+		} else {
+			logger.Printf("daemon attached pid=%d socket=%s", res.Status.PID, res.Status.Socket)
+		}
+	} else {
+		logger.Printf("daemon autostart disabled")
+	}
+	client, err := api.NewClient(sock)
+	if err != nil {
+		logger.Printf("daemon client failed: %v", err)
+		return err
+	}
 	srv := mcp.NewServer(client, resolved, version)
-	return srv.Serve(ctx, os.Stdin, os.Stdout)
+	srv.SetLogger(logger)
+	err = srv.Serve(ctx, os.Stdin, os.Stdout)
+	if err != nil {
+		logger.Printf("mcp exited with error: %v", err)
+	} else {
+		logger.Printf("mcp stopped")
+	}
+	return err
 }

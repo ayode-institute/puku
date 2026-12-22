@@ -70,6 +70,7 @@ type runningServer struct {
 type Manager struct {
 	worktree   string
 	home       string
+	logDir     string
 	specs      []Spec
 	configHash string
 	mu         sync.Mutex
@@ -80,6 +81,12 @@ type Manager struct {
 
 // NewManager reads provider configuration for worktree and creates a manager.
 func NewManager(worktree, home string) (*Manager, error) {
+	return NewManagerWithLogDir(worktree, home, "")
+}
+
+// NewManagerWithLogDir reads provider configuration and writes provider
+// subprocess logs to logDir (default: <home>/providers).
+func NewManagerWithLogDir(worktree, home, logDir string) (*Manager, error) {
 	root, err := resolveWorktree(worktree)
 	if err != nil {
 		return nil, err
@@ -95,12 +102,15 @@ func NewManager(worktree, home string) (*Manager, error) {
 			home = filepath.Join(os.TempDir(), "puku")
 		}
 	}
+	if logDir == "" {
+		logDir = filepath.Join(home, "providers")
+	}
 	cfgPath := filepath.Join(root, ".puku.json")
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return &Manager{
-				worktree: root, home: home,
+				worktree: root, home: home, logDir: logDir,
 				servers: map[string]*runningServer{},
 				cache:   map[string]json.RawMessage{},
 			}, nil
@@ -135,7 +145,7 @@ func NewManager(worktree, home string) (*Manager, error) {
 	}
 	sum := sha256.Sum256(b)
 	return &Manager{
-		worktree: root, home: home, specs: cfg.Providers,
+		worktree: root, home: home, logDir: logDir, specs: cfg.Providers,
 		configHash: hex.EncodeToString(sum[:]),
 		servers:    map[string]*runningServer{},
 		cache:      map[string]json.RawMessage{},
@@ -286,11 +296,15 @@ func (m *Manager) startServerLocked(ctx context.Context, spec Spec) (*runningSer
 		}
 		cmd = exec.CommandContext(context.Background(), program, args[1:]...)
 		cmd.Dir = workingDir
-		logDir := filepath.Join(m.home, "providers")
+		logDir := m.logDir
+		if logDir == "" {
+			logDir = filepath.Join(m.home, "providers")
+		}
 		if err := os.MkdirAll(logDir, 0o700); err != nil {
 			return nil, err
 		}
-		lf, err := os.OpenFile(filepath.Join(logDir, "provider-"+spec.ID+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		wtKey := worktreeKey(m.worktree)
+		lf, err := os.OpenFile(filepath.Join(logDir, "provider-"+spec.ID+"-"+wtKey+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, err
 		}
@@ -486,4 +500,9 @@ func gitState(root string) (head string, dirty bool, ok bool) {
 		return "", false, false
 	}
 	return head, strings.TrimSpace(string(out)) != "", true
+}
+
+func worktreeKey(root string) string {
+	sum := sha256.Sum256([]byte(root))
+	return hex.EncodeToString(sum[:8])
 }

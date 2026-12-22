@@ -208,6 +208,24 @@ Provider framework (implemented):
   provider specification, tool, canonical arguments, and executable size/mtime;
   dirty worktrees bypass the cache.
 
+## Daemon lifecycle and logging (implemented)
+
+- `puku daemon run|start|stop|shutdown|restart|status|logs` lifecycle commands.
+- Lifetime exclusive `flock` PID lock at `<socket>.pid` with PID metadata
+  (pid, socket, home, log directory, start time, version).
+- Short-lived start lock at `<socket>.start.lock` used by `daemon start` and
+  MCP auto-start so concurrent sessions converge on one daemon.
+- `puku mcp` health-checks an existing daemon and attaches; otherwise it
+  acquires the start lock and starts one detached daemon.
+- Separate flat-file logs:
+  - `logs/daemon-<timestamp>-<pid>/daemon.log`
+  - `logs/daemon-<timestamp>-<pid>/provider-<id>-<worktree-key>.log`
+  - `logs/mcp-<timestamp>-<pid>/mcp.log`
+- MCP stdio stdout remains pure JSON-RPC; MCP session diagnostics go only to
+  its per-session `mcp.log`.
+- Canonical index status command is `puku index status [path]` (top-level
+  `puku status` shortcut removed).
+
 ## Phase 3 — semantic and hybrid retrieval (implemented)
 
 Implemented in the current tree:
