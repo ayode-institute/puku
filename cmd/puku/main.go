@@ -27,6 +27,7 @@ import (
 	"github.com/ayode-institute/puku/internal/index"
 	"github.com/ayode-institute/puku/internal/mcp"
 	"github.com/ayode-institute/puku/internal/provider"
+	"github.com/ayode-institute/puku/server"
 )
 
 const version = "0.1.0"
@@ -111,7 +112,7 @@ Commands:
   daemon restart           Stop and start the daemon
   daemon status            Show daemon health and metadata
   daemon logs              Show or follow the daemon log
-  mcp                      Run the stdio MCP server
+  mcp [--listen ADDR]      Run the MCP server (stdio, or HTTP with --listen)
   version                  Print version information
 
 Query flags: --json, --home DIR, --root PATH, --depth N, --relation R (repeatable), --limit N,
@@ -896,6 +897,7 @@ func runMCP(args []string) error {
 	socket := fs.String("socket", "", "Unix socket path")
 	home := fs.String("home", "", "cache home")
 	noStart := fs.Bool("no-autostart", false, "do not auto-start daemon")
+	listen := fs.String("listen", "", "serve HTTP MCP on this address instead of stdio")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -935,6 +937,16 @@ func runMCP(args []string) error {
 	logger.Printf("mcp starting pid=%d version=%s worktree=%s socket=%s home=%s", os.Getpid(), version, resolved, sock, h)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *listen != "" {
+		logger.Printf("mcp http listening address=%s", *listen)
+		err := server.Serve(ctx, *listen, server.Options{Worktree: resolved, Home: h, Version: version, Logger: logger})
+		if err != nil {
+			logger.Printf("mcp http exited with error: %v", err)
+		} else {
+			logger.Printf("mcp http stopped")
+		}
+		return err
+	}
 	if !*noStart {
 		res, err := daemon.EnsureRunning(ctx, h, sock)
 		if err != nil {

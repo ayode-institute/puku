@@ -292,13 +292,17 @@ the MCP server exposes a `provider_status` tool for readiness/diagnostics.
 ## MCP server and daemon
 
 The daemon owns cached indexes, query execution, and repository-local provider
-processes. `puku mcp` is a thin per-session stdio MCP server bound to one
-worktree; it attaches to the running daemon and auto-starts one when none is
-reachable.
+processes. `puku mcp` is a thin per-session MCP server bound to one worktree;
+without `--listen` it speaks stdio and attaches to the running daemon, auto-
+starting one when none is reachable. With `--listen ADDR` it serves Streamable
+HTTP instead: `GET /` is the readiness endpoint and `POST /mcp` accepts JSON-RPC.
+The HTTP mode uses puku's local index store directly and is the transport used
+by Hartebeest-managed steps.
 
 Daemon lifecycle commands:
 
 ```sh
+puku mcp [--listen 127.0.0.1:PORT] [--worktree PATH] [--home DIR]
 puku daemon run       [--socket PATH] [--home DIR]
 puku daemon start     [--socket PATH] [--home DIR] [--json]
 puku daemon stop      [--socket PATH] [--home DIR] [--timeout SECONDS]

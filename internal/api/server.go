@@ -153,7 +153,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, Response{Error: err.Error(), Kind: "error"})
 		return
 	}
-	result, err := s.execute(req)
+	result, err := s.execute(r.Context(), req)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, index.ErrAmbiguous) || errors.Is(err, index.ErrNotFound) || errors.Is(err, index.ErrNoIndex) {
@@ -171,7 +171,7 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, Response{Result: raw})
 }
 
-func (s *Server) execute(req Request) (any, error) {
+func (s *Server) execute(ctx context.Context, req Request) (any, error) {
 	if req.Op == "status" {
 		return index.Status(index.Options{Home: s.home, Root: req.Root})
 	}
@@ -180,7 +180,7 @@ func (s *Server) execute(req Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		tools, statuses, err := mgr.Tools(context.Background())
+		tools, statuses, err := mgr.Tools(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -197,7 +197,7 @@ func (s *Server) execute(req Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return mgr.Call(context.Background(), req.ProviderTool, req.Arguments)
+		return mgr.Call(ctx, req.ProviderTool, req.Arguments)
 	}
 	eng, err := s.engineFor(req.Root)
 	if err != nil {
@@ -246,17 +246,30 @@ func (s *Server) execute(req Request) (any, error) {
 		}
 		return eng.Related(req.Symbol, depth)
 	case "semantic":
-		return eng.SemanticSearch(context.Background(), req.Query, index.SemanticOptions{
+		return eng.SemanticSearch(ctx, req.Query, index.SemanticOptions{
 			PathPrefix: req.PathPrefix, Limit: req.Limit, IncludeUncurated: req.IncludeUncurated,
 		})
 	case "hybrid":
-		return eng.HybridSearch(context.Background(), req.Query, index.HybridOptions{
+		return eng.HybridSearch(ctx, req.Query, index.HybridOptions{
 			PathPrefix: req.PathPrefix, Limit: req.Limit, CandidateLimit: req.CandidateLimit,
 			IncludeUncurated: req.IncludeUncurated, NoRerank: req.NoRerank,
 		})
 	default:
 		return nil, fmt.Errorf("unknown op %q", req.Op)
 	}
+}
+
+// Execute runs one query request in-process and returns its JSON result.
+func (s *Server) Execute(ctx context.Context, req Request) (json.RawMessage, error) {
+	result, err := s.execute(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

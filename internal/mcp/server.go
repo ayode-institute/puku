@@ -79,7 +79,11 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		if len(line) > 0 {
 			line = []byte(strings.TrimSpace(string(line)))
 			if len(line) > 0 {
-				s.handleLine(ctx, line)
+				if response, ok := s.Handle(ctx, line); ok {
+					if werr := s.writeBytes(response); werr != nil {
+						return werr
+					}
+				}
 			}
 		}
 		if err != nil {
@@ -92,26 +96,32 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 }
 
 func (s *Server) write(v any) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	_, err = s.out.Write(append(b, '\n'))
+	return s.writeBytes(b)
+}
+
+func (s *Server) writeBytes(b []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.out.Write(append(b, '\n'))
 	return err
 }
 
-func (s *Server) handleLine(ctx context.Context, line []byte) {
+// Handle processes one JSON-RPC request line and returns the encoded response.
+// ok is false for notifications, which have no response.
+func (s *Server) Handle(ctx context.Context, line []byte) (response []byte, ok bool) {
 	var req rpcRequest
 	if err := json.Unmarshal(line, &req); err != nil {
 		s.logf("mcp parse error: %v", err)
-		_ = s.write(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
-		return
+		b, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "parse error"}})
+		return b, true
 	}
 	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
 	if isNotification {
-		return
+		return nil, false
 	}
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
 	switch req.Method {
@@ -163,7 +173,11 @@ func (s *Server) handleLine(ctx context.Context, line []byte) {
 		s.logf("mcp method not found: %s", req.Method)
 		resp.Error = &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)}
 	}
-	_ = s.write(resp)
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }
 
 func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
