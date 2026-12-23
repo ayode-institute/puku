@@ -139,10 +139,10 @@ Query flags:
 - `--root PATH` / `--worktree PATH` — target worktree
 - `--relation R` — relation filter, repeatable
 - `--depth N` — traversal depth
-- `--limit N` — maximum results
+- `--limit N` — maximum results (exact search defaults to 50 and is capped at 1000)
 - `--path-prefix DIR` — restrict document search to a path prefix
 - `--case-sensitive` — exact search matches case exactly
-- `--all` — return all exact occurrences up to the safety cap
+- `--all` — return every exact occurrence up to the 1000-hit output cap
 - `--candidate-limit N` — candidates per retriever before hybrid fusion
 - `--include-uncurated` — include paths outside the curated selection
 - `--no-rerank` — skip reranking and use fused rank order
@@ -154,8 +154,9 @@ For type/class seeds, `affected` also seeds member methods so callers of a
 method are reachable from the owner type.
 
 Symbol resolution accepts a node ID, exact label, bare callable name (with or
-without trailing `()`), file path, or unique substring. Ambiguous queries fail
-with candidate lists instead of guessing.
+without trailing `()`), file path, or unique substring. An ambiguous query
+returns the candidate nodes (id, label, kind, file, and line) instead of
+guessing; retrying with one candidate's `id` resolves it.
 
 Document search details:
 
@@ -163,8 +164,10 @@ Document search details:
   tokenization. It returns ranked chunks with path, heading breadcrumb, line
   range, score, and snippet.
 - `exact` performs literal substring matching (case-insensitive by default) and
-  returns path, heading breadcrumb, line, column, match, and snippet. Use
-  `--all` or the MCP `all` flag to find every restatement.
+  returns path, heading breadcrumb, line, column, match, and snippet. The
+  default limit is 50 and the maximum is 1000; `--all` opts into the maximum.
+  Results report `total` (every in-scope match), `returned`, `limit`,
+  `max_limit`, and `truncated`.
 - `structure` returns a document's headings (with level and line) plus outgoing
   and incoming links.
 - `related` traverses document links in both directions.
@@ -368,7 +371,7 @@ MCP tools:
 | `code_graph_path` | Shortest undirected path between two nodes |
 | `code_graph_status` | Index presence and staleness |
 | `search_lexical` | BM25 lexical search over document chunks |
-| `search_exact` | Literal substring search with line/column hits and `all` |
+| `search_exact` | Literal substring search with line/column hits, limit metadata, and `all` up to the cap |
 | `docs_structure` | Document headings and outgoing/incoming links |
 | `docs_related` | Linked documents in either direction |
 | `search_semantic` | Local embedding similarity over curated chunks |
@@ -378,7 +381,28 @@ MCP tools:
 
 Every tool accepts an optional `worktree` argument to override the bound
 worktree for that call. Tool results are JSON text content carrying node and
-edge provenance (file, line, relation).
+edge provenance (file, line, relation). Ambiguous symbol queries keep
+`isError: true` and return up to 20 candidate nodes (id, label, kind, file,
+line, and total count) in both the text content and `structuredContent`, plus a
+hint to retry with a candidate `id`.
+
+### Result limits and freshness
+
+- `search_exact` returns 50 hits by default and never more than 1000; the MCP
+  `all` argument opts into the 1000-hit cap rather than an unbounded scan. The
+  result carries `total` (every in-scope match), `returned`, `limit`,
+  `max_limit`, and `truncated`, so callers can tell a complete result from a
+  capped one.
+- In HTTP MCP mode, `GET /` reports `ready` and an `index` snapshot (`exists`,
+  `stale`, `built_at`, `built_at_commit`, `current_commit`, `checked_at`) and
+  returns `503` when the index file is missing. Startup checks the index first:
+  a missing index is built, a stale index is refreshed once under the worktree
+  lock (concurrent startups therefore do not rebuild), and an unreadable or
+  unsupported index fails startup with a rebuild instruction. Live freshness is
+  always available through `code_graph_status` or `puku index status`.
+- Staleness follows the index status rule: the build commit differs from the
+  current commit. Uncommitted edits are reported by `dirty` but do not force a
+  refresh.
 
 ## Storage and safety
 

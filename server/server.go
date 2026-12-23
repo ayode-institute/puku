@@ -44,10 +44,11 @@ func NewHandler(ctx context.Context, opts Options) (http.Handler, func(), error)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := os.Stat(index.IndexPath(home, resolved)); err != nil {
-		if !os.IsNotExist(err) {
-			return nil, nil, err
-		}
+	st, err := index.Status(index.Options{Home: home, Root: resolved})
+	if err != nil {
+		return nil, nil, fmt.Errorf("inspect puku index for %s: %w (run puku index rebuild)", resolved, err)
+	}
+	if !st.Exists {
 		if opts.Logger != nil {
 			opts.Logger.Printf("puku index missing for %s; building", resolved)
 		}
@@ -55,12 +56,44 @@ func NewHandler(ctx context.Context, opts Options) (http.Handler, func(), error)
 			return nil, nil, fmt.Errorf("build puku index for %s: %w", resolved, err)
 		}
 	}
+	st, refreshed, err := index.EnsureFresh(index.Options{Home: home, Root: resolved})
+	if err != nil {
+		return nil, nil, fmt.Errorf("refresh puku index for %s: %w", resolved, err)
+	}
+	if refreshed && opts.Logger != nil {
+		opts.Logger.Printf("puku index refreshed for %s built_at_commit=%s", resolved, st.BuiltAtCommit)
+	}
+	if st.Stale {
+		return nil, nil, fmt.Errorf("puku index for %s is stale after refresh (run puku index rebuild)", resolved)
+	}
+	checkedAt := time.Now().UTC().Format(time.RFC3339)
+	snapshot := map[string]any{
+		"exists":          st.Exists,
+		"stale":           st.Stale,
+		"built_at":        st.BuiltAt,
+		"built_at_commit": st.BuiltAtCommit,
+		"current_commit":  st.CurrentCommit,
+		"checked_at":      checkedAt,
+	}
+	readiness := func() map[string]any {
+		out := make(map[string]any, len(snapshot))
+		for k, v := range snapshot {
+			out[k] = v
+		}
+		if _, err := os.Stat(index.IndexPath(home, resolved)); err != nil {
+			if os.IsNotExist(err) {
+				out["exists"] = false
+				out["stale"] = true
+			}
+		}
+		return out
+	}
 	querier := api.NewLocalQuerier(home)
 	srv := mcp.NewServer(querier, resolved, opts.Version)
 	if opts.Logger != nil {
 		srv.SetLogger(opts.Logger)
 	}
-	return mcp.NewHTTPHandler(srv, opts.Version), querier.Close, nil
+	return mcp.NewHTTPHandlerWithOptions(srv, opts.Version, mcp.HTTPOptions{Readiness: readiness}), querier.Close, nil
 }
 
 // Serve listens on a loopback/TCP address and serves the HTTP MCP endpoint until

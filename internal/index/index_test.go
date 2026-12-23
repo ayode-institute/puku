@@ -9,7 +9,9 @@ package index
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -339,5 +341,113 @@ func TestStatusStaleOnHeadMismatch(t *testing.T) {
 	}
 	if !st.Exists || st.BuiltAtCommit != "old-commit" {
 		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestAmbiguousSQLLookupCandidates(t *testing.T) {
+	root := t.TempDir()
+	_, eng, _ := buildTestIndex(t, root, map[string]string{
+		"sql/a.sql": "CREATE TABLE users (id INT);\nCREATE PROCEDURE refresh_users()\nBEGIN\n  SELECT * FROM users;\nEND;\n",
+		"sql/b.sql": "CREATE TABLE users (id INT);\nCREATE PROCEDURE refresh_users()\nBEGIN\n  SELECT * FROM users;\nEND;\n",
+	})
+	_, err := eng.Callers("refresh_users", 1)
+	if !errors.Is(err, ErrAmbiguous) {
+		t.Fatalf("Callers(refresh_users) error = %v, want ambiguous", err)
+	}
+	var amb *AmbiguousError
+	if !errors.As(err, &amb) {
+		t.Fatalf("error is not *AmbiguousError: %v", err)
+	}
+	candidates, total := amb.BoundedCandidates(MaxAmbiguousCandidates)
+	if total != 2 || len(candidates) != 2 {
+		t.Fatalf("candidates total=%d len=%d", total, len(candidates))
+	}
+	wantIDs := []string{"sql/a.sql#refresh_users", "sql/b.sql#refresh_users"}
+	for i, candidate := range candidates {
+		if candidate.ID != wantIDs[i] {
+			t.Fatalf("candidate %d id = %q, want %q", i, candidate.ID, wantIDs[i])
+		}
+		if candidate.Label != "refresh_users" || candidate.Kind != "sql_procedure" {
+			t.Fatalf("candidate %d = %+v", i, candidate)
+		}
+		if candidate.File != strings.TrimSuffix(wantIDs[i], "#refresh_users") || candidate.Line < 1 {
+			t.Fatalf("candidate %d provenance = %+v", i, candidate)
+		}
+	}
+	res, err := eng.Callers("sql/a.sql#refresh_users", 1)
+	if err != nil {
+		t.Fatalf("Callers by node id: %v", err)
+	}
+	if res.Seed.ID != "sql/a.sql#refresh_users" {
+		t.Fatalf("resolved seed = %+v", res.Seed)
+	}
+}
+
+func indexTestGit(t *testing.T, root string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func commitIndexTestRepo(t *testing.T, root string) string {
+	t.Helper()
+	indexTestGit(t, root, "add", "-A")
+	indexTestGit(t, root, "commit", "-q", "-m", "test")
+	return indexTestGit(t, root, "rev-parse", "HEAD")
+}
+
+func TestEnsureFreshSkipsFreshAndRefreshesStale(t *testing.T) {
+	root := t.TempDir()
+	indexTestGit(t, root, "init", "-q")
+	indexTestGit(t, root, "config", "user.email", "test@example.invalid")
+	indexTestGit(t, root, "config", "user.name", "Test")
+	writeTestFiles(t, root, map[string]string{"a.go": "package a\n\nfunc A() { B() }\nfunc B() {}\n"})
+	commitIndexTestRepo(t, root)
+	home := t.TempDir()
+	opts := Options{Home: home, Root: root}
+	if _, err := Build(opts); err != nil {
+		t.Fatal(err)
+	}
+	st, refreshed, err := EnsureFresh(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed || st.Stale {
+		t.Fatalf("fresh index refreshed=%v stale=%v", refreshed, st.Stale)
+	}
+	writeTestFiles(t, root, map[string]string{"a.go": "package a\n\nfunc A() { B() }\nfunc B() { C() }\nfunc C() {}\n"})
+	head := commitIndexTestRepo(t, root)
+	st, refreshed, err = EnsureFresh(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refreshed {
+		t.Fatal("stale index was not refreshed")
+	}
+	if st.Stale || st.BuiltAtCommit != head {
+		t.Fatalf("post-refresh status = %+v, want stale=false commit=%s", st, head)
+	}
+	refreshedAt := st.BuiltAt
+	indexPath := IndexPath(home, root)
+	before, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, refreshed, err = EnsureFresh(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed || st.BuiltAt != refreshedAt || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("second EnsureFresh refreshed=%v BuiltAt=%s"+
+			" want=%s modtime=%s want=%s", refreshed, st.BuiltAt, refreshedAt,
+			after.ModTime(), before.ModTime())
 	}
 }

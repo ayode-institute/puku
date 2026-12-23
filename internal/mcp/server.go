@@ -359,6 +359,26 @@ func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, 
 }
 
 func providerErrorResult(err error) map[string]any {
+	if amb, ok := api.AmbiguityFromError(err); ok {
+		hint := "ambiguous query: retry with a candidate node id from candidates[].id"
+		if len(amb.Candidates) > 0 {
+			hint = fmt.Sprintf("ambiguous query: retry with a candidate node id, for example %q", amb.Candidates[0].ID)
+		}
+		payload := map[string]any{
+			"error":           err.Error(),
+			"kind":            "ambiguous",
+			"query":           amb.Query,
+			"candidates":      amb.Candidates,
+			"candidate_total": amb.Total,
+			"hint":            hint,
+		}
+		encoded, _ := json.Marshal(payload)
+		return map[string]any{
+			"content":           []any{map[string]any{"type": "text", "text": string(encoded)}},
+			"structuredContent": payload,
+			"isError":           true,
+		}
+	}
 	var remote *api.RemoteError
 	kind := "error"
 	if errors.As(err, &remote) {
@@ -376,6 +396,14 @@ func toolDefinitions() []map[string]any {
 		"type":        "string",
 		"description": "Optional worktree root override; defaults to the MCP server's bound worktree.",
 	}
+	symbolArg := map[string]any{
+		"type":        "string",
+		"description": "Symbol name, label, node id, or file path. Ambiguous queries return candidate node ids; retry with one candidate's id.",
+	}
+	pathArg := map[string]any{
+		"type":        "string",
+		"description": "File path, heading, or node query. Ambiguous queries return candidate node ids; retry with one candidate's id.",
+	}
 	return []map[string]any{
 		{
 			"name":        "code_graph_affected",
@@ -383,7 +411,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"symbol":    map[string]any{"type": "string", "description": "Symbol name, label, node ID, or file path."},
+					"symbol":    symbolArg,
 					"relations": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional relation filter."},
 					"depth":     map[string]any{"type": "integer", "minimum": 1, "description": "Traversal depth (default 2)."},
 					"worktree":  worktree,
@@ -398,7 +426,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"symbol":   map[string]any{"type": "string"},
+					"symbol":   symbolArg,
 					"depth":    map[string]any{"type": "integer", "minimum": 1},
 					"worktree": worktree,
 				},
@@ -412,7 +440,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"symbol":   map[string]any{"type": "string"},
+					"symbol":   symbolArg,
 					"depth":    map[string]any{"type": "integer", "minimum": 1},
 					"worktree": worktree,
 				},
@@ -426,7 +454,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"symbol":   map[string]any{"type": "string"},
+					"symbol":   symbolArg,
 					"depth":    map[string]any{"type": "integer", "minimum": 1},
 					"worktree": worktree,
 				},
@@ -454,7 +482,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"symbol":   map[string]any{"type": "string"},
+					"symbol":   symbolArg,
 					"worktree": worktree,
 				},
 				"required":             []string{"symbol"},
@@ -467,8 +495,8 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"from":     map[string]any{"type": "string"},
-					"to":       map[string]any{"type": "string"},
+					"from":     symbolArg,
+					"to":       symbolArg,
 					"worktree": worktree,
 				},
 				"required":             []string{"from", "to"},
@@ -503,15 +531,15 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "search_exact",
-			"description": "Find literal substring occurrences, with path, line, column, and snippet; use all to find every restatement.",
+			"description": "Find literal substring occurrences, with path, line, column, and snippet. Results report total, returned, limit, max_limit, and truncated; the default is 50 hits and the cap is 1000, and all returns up to the cap.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"query":          map[string]any{"type": "string", "description": "Literal text or identifier to find."},
 					"path_prefix":    map[string]any{"type": "string", "description": "Optional path prefix filter."},
 					"case_sensitive": map[string]any{"type": "boolean", "description": "Match case exactly (default false)."},
-					"limit":          map[string]any{"type": "integer", "minimum": 1, "description": "Maximum hits (default 50)."},
-					"all":            map[string]any{"type": "boolean", "description": "Return all occurrences up to the safety cap."},
+					"limit":          map[string]any{"type": "integer", "minimum": 1, "description": "Maximum hits (default 50, capped at 1000)."},
+					"all":            map[string]any{"type": "boolean", "description": "Return every occurrence up to the output cap (1000)."},
 					"worktree":       worktree,
 				},
 				"required":             []string{"query"},
@@ -524,7 +552,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":     map[string]any{"type": "string", "description": "File path or document node query."},
+					"path":     pathArg,
 					"worktree": worktree,
 				},
 				"required":             []string{"path"},
@@ -537,7 +565,7 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":     map[string]any{"type": "string", "description": "File path, heading, or node query."},
+					"path":     pathArg,
 					"depth":    map[string]any{"type": "integer", "minimum": 1, "description": "Traversal depth (default 1)."},
 					"worktree": worktree,
 				},
