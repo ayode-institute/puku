@@ -226,3 +226,44 @@ func TestProviderToolsListAndCall(t *testing.T) {
 		t.Fatalf("content = %+v", content)
 	}
 }
+
+func TestServerDiscoverAndModernResults(t *testing.T) {
+	q := &fakeQuerier{}
+	discover := `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}`
+	resps := runMCP(t, q,
+		`{"jsonrpc":"2.0","id":1,"method":"server/discover","params":`+discover+`}`+"\n"+
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":`+discover+`}`+"\n"+
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_graph_status","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`+"\n")
+	if len(resps) != 3 {
+		t.Fatalf("responses = %d, want 3", len(resps))
+	}
+	discovered := resps[0]["result"].(map[string]any)
+	if discovered["resultType"] != "complete" {
+		t.Fatalf("discover resultType = %v", discovered["resultType"])
+	}
+	versions := discovered["supportedVersions"].([]any)
+	if len(versions) != 1 || versions[0] != "2026-07-28" {
+		t.Fatalf("supportedVersions = %+v", versions)
+	}
+	if _, ok := discovered["capabilities"].(map[string]any)["tools"]; !ok {
+		t.Fatalf("discover capabilities = %+v", discovered["capabilities"])
+	}
+	meta := discovered["_meta"].(map[string]any)["io.modelcontextprotocol/serverInfo"].(map[string]any)
+	if meta["name"] != "puku" || meta["version"] != "test-version" {
+		t.Fatalf("discover serverInfo = %+v", meta)
+	}
+	if _, ok := discovered["ttlMs"]; !ok || discovered["cacheScope"] != "public" {
+		t.Fatalf("discover cache fields = %+v", discovered)
+	}
+	listResult := resps[1]["result"].(map[string]any)
+	if listResult["resultType"] != "complete" || listResult["cacheScope"] != "private" {
+		t.Fatalf("modern tools/list = %+v", listResult)
+	}
+	if _, ok := listResult["_meta"].(map[string]any)["io.modelcontextprotocol/serverInfo"]; !ok {
+		t.Fatalf("modern tools/list _meta = %+v", listResult["_meta"])
+	}
+	callResult := resps[2]["result"].(map[string]any)
+	if callResult["resultType"] != "complete" || callResult["isError"] != false {
+		t.Fatalf("modern tools/call = %+v", callResult)
+	}
+}
