@@ -297,7 +297,9 @@ without `--listen` it speaks stdio and attaches to the running daemon, auto-
 starting one when none is reachable. With `--listen ADDR` it serves Streamable
 HTTP instead: `GET /` is the readiness endpoint and `POST /mcp` accepts JSON-RPC.
 The HTTP mode uses puku's local index store directly and is the transport used
-by Hartebeest-managed steps.
+by Hartebeest-managed steps. The MCP server also answers `server/discover` for
+protocol revision 2026-07-28 while keeping the legacy `initialize` handshake for
+older clients.
 
 Daemon lifecycle commands:
 

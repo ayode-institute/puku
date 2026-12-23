@@ -46,6 +46,10 @@ func TestHTTPHandlerHealthAndMCP(t *testing.T) {
 	if resp["result"].(map[string]any)["serverInfo"].(map[string]any)["name"] != "puku" {
 		t.Fatalf("initialize response = %+v", resp)
 	}
+	rec = postMCP(t, handler, `{"jsonrpc":"2.0","id":4,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"supportedVersions":["2026-07-28"]`) {
+		t.Fatalf("server/discover status=%d body=%s", rec.Code, rec.Body.String())
+	}
 	rec = postMCP(t, handler, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
 	var list struct {
 		Result struct {

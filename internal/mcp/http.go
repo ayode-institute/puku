@@ -72,6 +72,14 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	response, ok := h.server.Handle(r.Context(), body)
 	protocol := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
 	if protocol == "" {
+		var envelope struct {
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(body, &envelope) == nil {
+			protocol = requestProtocolVersion(envelope.Params)
+		}
+	}
+	if protocol == "" {
 		protocol = defaultHTTPProtocolVersion
 	}
 	w.Header().Set("MCP-Protocol-Version", protocol)

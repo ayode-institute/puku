@@ -22,6 +22,8 @@ import (
 	"github.com/ayode-institute/puku/internal/provider"
 )
 
+const modernProtocolVersion = "2026-07-28"
+
 // Querier is the daemon-facing query interface.
 type Querier interface {
 	Do(ctx context.Context, req api.Request) (json.RawMessage, error)
@@ -124,6 +126,7 @@ func (s *Server) Handle(ctx context.Context, line []byte) (response []byte, ok b
 		return nil, false
 	}
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
+	modern := requestProtocolVersion(req.Params) == modernProtocolVersion
 	switch req.Method {
 	case "initialize":
 		protocol := "2024-11-05"
@@ -138,8 +141,21 @@ func (s *Server) Handle(ctx context.Context, line []byte) (response []byte, ok b
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]any{"name": "puku", "version": s.version},
 		}
+	case "server/discover":
+		resp.Result = map[string]any{
+			"resultType":        "complete",
+			"supportedVersions": []string{modernProtocolVersion},
+			"capabilities":      map[string]any{"tools": map[string]any{}},
+			"_meta":             s.resultMeta(),
+			"ttlMs":             300000,
+			"cacheScope":        "public",
+		}
 	case "ping":
-		resp.Result = map[string]any{}
+		result := map[string]any{}
+		if modern {
+			result = s.decorateResult(result)
+		}
+		resp.Result = result
 	case "tools/list":
 		defs := toolDefinitions()
 		if raw, err := s.q.Do(ctx, api.Request{Op: "provider_tools", Root: s.defaultRoot}); err == nil {
@@ -161,11 +177,23 @@ func (s *Server) Handle(ctx context.Context, line []byte) (response []byte, ok b
 				}
 			}
 		}
-		resp.Result = map[string]any{"tools": defs}
+		result := map[string]any{"tools": defs}
+		if modern {
+			result = s.decorateResult(result)
+			result["ttlMs"] = 0
+			result["cacheScope"] = "private"
+		}
+		resp.Result = result
 	case "tools/call":
 		result, rpcErr := s.handleToolCall(ctx, req.Params)
 		if rpcErr != nil {
 			resp.Error = rpcErr
+		} else if modern {
+			if object, ok := result.(map[string]any); ok {
+				resp.Result = s.decorateResult(object)
+			} else {
+				resp.Result = result
+			}
 		} else {
 			resp.Result = result
 		}
@@ -178,6 +206,38 @@ func (s *Server) Handle(ctx context.Context, line []byte) (response []byte, ok b
 		return nil, false
 	}
 	return b, true
+}
+
+// requestProtocolVersion reads the stateless MCP _meta protocol version.
+func requestProtocolVersion(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var params struct {
+		Meta struct {
+			ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(raw, &params) != nil {
+		return ""
+	}
+	return strings.TrimSpace(params.Meta.ProtocolVersion)
+}
+
+func (s *Server) resultMeta() map[string]any {
+	return map[string]any{
+		"io.modelcontextprotocol/serverInfo": map[string]any{
+			"name": "puku", "version": s.version,
+		},
+	}
+}
+
+func (s *Server) decorateResult(result map[string]any) map[string]any {
+	result["resultType"] = "complete"
+	if _, ok := result["_meta"]; !ok {
+		result["_meta"] = s.resultMeta()
+	}
+	return result
 }
 
 func (s *Server) handleToolCall(ctx context.Context, raw json.RawMessage) (any, *rpcError) {
