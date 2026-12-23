@@ -90,3 +90,54 @@ func TestHTTPHandlerRejectsForeignOrigin(t *testing.T) {
 	ctx := context.Background()
 	_ = ctx
 }
+
+func TestHTTPReadinessReportsIndex(t *testing.T) {
+	srv := NewServer(&fakeQuerier{}, "/tmp/root", "v")
+	ready := map[string]any{
+		"exists": true, "stale": false, "built_at": "2026-01-01T00:00:00Z",
+		"built_at_commit": "abc", "current_commit": "abc", "checked_at": "2026-01-01T00:00:00Z",
+	}
+	handler := NewHTTPHandlerWithOptions(srv, "v", HTTPOptions{Readiness: func() map[string]any { return ready }})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ready status = %d", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["ready"] != true {
+		t.Fatalf("ready = %v", body["ready"])
+	}
+	snapshot, ok := body["index"].(map[string]any)
+	if !ok || snapshot["built_at_commit"] != "abc" || snapshot["stale"] != false {
+		t.Fatalf("index snapshot = %+v", body["index"])
+	}
+	missing := map[string]any{"exists": false, "stale": true, "checked_at": "2026-01-01T00:00:00Z"}
+	handler = NewHTTPHandlerWithOptions(srv, "v", HTTPOptions{Readiness: func() map[string]any { return missing }})
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing status = %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["ready"] != false {
+		t.Fatalf("missing ready = %v", body["ready"])
+	}
+	legacy := NewHTTPHandler(srv, "v")
+	rec = httptest.NewRecorder()
+	legacy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mode":"mcp-http"`) {
+		t.Fatalf("legacy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var legacyBody map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &legacyBody); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := legacyBody["ready"]; ok {
+		t.Fatalf("legacy body should omit readiness: %+v", legacyBody)
+	}
+}

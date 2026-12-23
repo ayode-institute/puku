@@ -271,54 +271,111 @@ func Refresh(opts Options) (UpdateStats, error) {
 	dir := IndexDir(home, root)
 	var stats UpdateStats
 	err = withLock(dir, func() error {
-		idx, err := LoadIndex(home, root)
-		if err != nil {
-			return err
-		}
-		rels, err := discoverFiles(root)
-		if err != nil {
-			return err
-		}
-		newFiles, added, changed, removed, unchanged, warnings := refreshFiles(root, rels, idx.Files)
-		cfg, err := readConfig(root)
-		if err != nil {
-			return err
-		}
-		idx.Config = cfg
-		idx.Files = newFiles
-		idx.Warnings = warnings
-		idx.Root = root
-		idx.ModulePath = parseModulePath(root)
-		idx.Graph = resolveGraph(root, idx.ModulePath, idx.Files)
-		idx.Chunks = collectChunks(idx.Files)
-		idx.SchemaVersion = SchemaVersion
-		idx.BuiltAt = time.Now().UTC()
-		idx.BuiltAtCommit, idx.Dirty = gitInfo(root)
-		vectors, model, dim, err := embedChunks(context.Background(), embed.FromEnv(), idx.Chunks, idx.EmbeddingModel, idx.EmbeddingDim, idx.Vectors)
-		if err != nil {
-			return err
-		}
-		idx.EmbeddingModel, idx.EmbeddingDim = model, dim
-		if err := SaveVectors(home, root, model, dim, vectors); err != nil {
-			return err
-		}
-		if err := SaveIndex(home, root, idx); err != nil {
-			return err
-		}
-		stats = UpdateStats{
-			Root: root, IndexPath: IndexPath(home, root), Files: len(idx.Files),
-			Added: added, Changed: changed, Removed: removed, Unchanged: unchanged,
-			Nodes: len(idx.Graph.Nodes), Edges: len(idx.Graph.Edges),
-			Docs: countDocs(idx.Files), Chunks: len(idx.Chunks),
-			Vectors: countVectors(idx.Chunks, vectors), EmbeddingModel: model,
-			Warnings: len(idx.Warnings), Mode: "refresh",
-		}
-		return nil
+		var refreshErr error
+		stats, refreshErr = refreshLocked(home, root)
+		return refreshErr
 	})
 	if err != nil {
 		return UpdateStats{}, err
 	}
 	return stats, nil
+}
+
+// refreshLocked refreshes the index for an already-resolved root. The caller
+// holds the per-worktree lock.
+func refreshLocked(home, root string) (UpdateStats, error) {
+	idx, err := LoadIndex(home, root)
+	if err != nil {
+		return UpdateStats{}, err
+	}
+	rels, err := discoverFiles(root)
+	if err != nil {
+		return UpdateStats{}, err
+	}
+	newFiles, added, changed, removed, unchanged, warnings := refreshFiles(root, rels, idx.Files)
+	cfg, err := readConfig(root)
+	if err != nil {
+		return UpdateStats{}, err
+	}
+	idx.Config = cfg
+	idx.Files = newFiles
+	idx.Warnings = warnings
+	idx.Root = root
+	idx.ModulePath = parseModulePath(root)
+	idx.Graph = resolveGraph(root, idx.ModulePath, idx.Files)
+	idx.Chunks = collectChunks(idx.Files)
+	idx.SchemaVersion = SchemaVersion
+	idx.BuiltAt = time.Now().UTC()
+	idx.BuiltAtCommit, idx.Dirty = gitInfo(root)
+	vectors, model, dim, err := embedChunks(context.Background(), embed.FromEnv(), idx.Chunks, idx.EmbeddingModel, idx.EmbeddingDim, idx.Vectors)
+	if err != nil {
+		return UpdateStats{}, err
+	}
+	idx.EmbeddingModel, idx.EmbeddingDim = model, dim
+	if err := SaveVectors(home, root, model, dim, vectors); err != nil {
+		return UpdateStats{}, err
+	}
+	if err := SaveIndex(home, root, idx); err != nil {
+		return UpdateStats{}, err
+	}
+	return UpdateStats{
+		Root: root, IndexPath: IndexPath(home, root), Files: len(idx.Files),
+		Added: added, Changed: changed, Removed: removed, Unchanged: unchanged,
+		Nodes: len(idx.Graph.Nodes), Edges: len(idx.Graph.Edges),
+		Docs: countDocs(idx.Files), Chunks: len(idx.Chunks),
+		Vectors: countVectors(idx.Chunks, vectors), EmbeddingModel: model,
+		Warnings: len(idx.Warnings), Mode: "refresh",
+	}, nil
+}
+
+// staleIdx reports whether idx no longer matches head under the repository's
+// existing staleness rule (schema or build-commit divergence).
+func staleIdx(idx *Index, head string) bool {
+	if idx.SchemaVersion != SchemaVersion {
+		return true
+	}
+	if head != "" && idx.BuiltAtCommit != "" && head != idx.BuiltAtCommit {
+		return true
+	}
+	return false
+}
+
+// EnsureFresh refreshes a stale index once under the per-worktree lock and
+// reports whether it wrote. A fresh index is left untouched.
+func EnsureFresh(opts Options) (StatusInfo, bool, error) {
+	home := opts.Home
+	if home == "" {
+		home = Home()
+	}
+	root, err := ResolveRoot(opts.Root)
+	if err != nil {
+		return StatusInfo{}, false, err
+	}
+	dir := IndexDir(home, root)
+	refreshed := false
+	err = withLock(dir, func() error {
+		idx, err := LoadIndex(home, root)
+		if err != nil {
+			return err
+		}
+		head, _ := gitInfo(root)
+		if !staleIdx(idx, head) {
+			return nil
+		}
+		if _, err := refreshLocked(home, root); err != nil {
+			return err
+		}
+		refreshed = true
+		return nil
+	})
+	if err != nil {
+		return StatusInfo{}, false, err
+	}
+	st, err := Status(Options{Home: home, Root: root})
+	if err != nil {
+		return StatusInfo{}, refreshed, err
+	}
+	return st, refreshed, nil
 }
 
 // Rebuild removes the index for root and builds it from scratch.
@@ -520,11 +577,6 @@ func Status(opts Options) (StatusInfo, error) {
 	st.Vectors = countVectors(idx.Chunks, idx.Vectors)
 	st.EmbeddingModel = idx.EmbeddingModel
 	st.Warnings = len(idx.Warnings)
-	if idx.SchemaVersion != SchemaVersion {
-		st.Stale = true
-	}
-	if head != "" && idx.BuiltAtCommit != "" && head != idx.BuiltAtCommit {
-		st.Stale = true
-	}
+	st.Stale = staleIdx(idx, head)
 	return st, nil
 }

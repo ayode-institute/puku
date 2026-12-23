@@ -18,15 +18,31 @@ import (
 
 const defaultHTTPProtocolVersion = "2025-06-18"
 
+// HTTPOptions configures optional readiness reporting for the HTTP MCP handler.
+type HTTPOptions struct {
+	Version   string
+	Readiness func() map[string]any
+}
+
 // NewHTTPHandler exposes the MCP server over Streamable HTTP.
 // GET/HEAD / is a readiness endpoint and POST /mcp accepts JSON-RPC.
+// A nil readiness function keeps the legacy readiness body.
 func NewHTTPHandler(server *Server, version string) http.Handler {
-	return &httpHandler{server: server, version: version}
+	return NewHTTPHandlerWithOptions(server, version, HTTPOptions{})
+}
+
+// NewHTTPHandlerWithOptions exposes the MCP server with readiness reporting.
+func NewHTTPHandlerWithOptions(server *Server, version string, opts HTTPOptions) http.Handler {
+	if opts.Version == "" {
+		opts.Version = version
+	}
+	return &httpHandler{server: server, version: opts.Version, readiness: opts.Readiness}
 }
 
 type httpHandler struct {
-	server  *Server
-	version string
+	server    *Server
+	version   string
+	readiness func() map[string]any
 }
 
 func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -36,13 +52,30 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		body := map[string]any{
+			"name": "puku", "version": h.version, "mode": "mcp-http",
+			"endpoint": "/mcp", "transport": "http",
+		}
+		status := http.StatusOK
+		if h.readiness != nil {
+			snapshot := h.readiness()
+			ready := true
+			if exists, ok := snapshot["exists"].(bool); ok && !exists {
+				ready = false
+			}
+			if stale, ok := snapshot["stale"].(bool); ok && stale {
+				ready = false
+			}
+			body["ready"] = ready
+			body["index"] = snapshot
+			if !ready {
+				status = http.StatusServiceUnavailable
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		if r.Method == http.MethodGet {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name": "puku", "version": h.version, "mode": "mcp-http",
-				"endpoint": "/mcp", "transport": "http",
-			})
+			_ = json.NewEncoder(w).Encode(body)
 		}
 		return
 	}

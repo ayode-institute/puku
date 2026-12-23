@@ -253,3 +253,36 @@ func TestDocRefreshUpdatesChunksAndLinks(t *testing.T) {
 		t.Fatalf("new link missing: %+v", related.Hits)
 	}
 }
+
+func TestExactSearchLimitsCapAndMetadata(t *testing.T) {
+	root := t.TempDir()
+	_, eng, _ := buildTestIndex(t, root, map[string]string{
+		"docs/big.txt": strings.Repeat("needle line\n", 1200),
+	})
+	def := eng.SearchExact("needle", ExactOptions{})
+	if def.Total != 1200 || def.Returned != 50 || len(def.Hits) != 50 {
+		t.Fatalf("default total=%d returned=%d hits=%d", def.Total, def.Returned, len(def.Hits))
+	}
+	if def.Limit != DefaultExactLimit || def.MaxLimit != MaxExactLimit || !def.Truncated {
+		t.Fatalf("default metadata = %+v", def)
+	}
+	all := eng.SearchExact("needle", ExactOptions{All: true})
+	if all.Total != 1200 || all.Returned != MaxExactLimit || len(all.Hits) != MaxExactLimit {
+		t.Fatalf("all total=%d returned=%d hits=%d", all.Total, all.Returned, len(all.Hits))
+	}
+	if all.Limit != MaxExactLimit || all.MaxLimit != MaxExactLimit || !all.Truncated {
+		t.Fatalf("all metadata = %+v", all)
+	}
+	clamped := eng.SearchExact("needle", ExactOptions{Limit: 5000})
+	if clamped.Limit != MaxExactLimit || clamped.Returned != MaxExactLimit || len(clamped.Hits) != MaxExactLimit {
+		t.Fatalf("clamped metadata = %+v", clamped)
+	}
+	small := eng.SearchExact("needle", ExactOptions{Limit: 3})
+	if small.Limit != 3 || small.Returned != 3 || len(small.Hits) != 3 || !small.Truncated || small.Total != 1200 {
+		t.Fatalf("small metadata = %+v", small)
+	}
+	none := eng.SearchExact("absent-token", ExactOptions{})
+	if none.Total != 0 || none.Returned != 0 || none.Truncated || none.Limit != DefaultExactLimit {
+		t.Fatalf("empty result = %+v", none)
+	}
+}

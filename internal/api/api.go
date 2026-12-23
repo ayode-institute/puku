@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 
+	"github.com/ayode-institute/puku/internal/graph"
 	"github.com/ayode-institute/puku/internal/index"
 )
 
@@ -40,18 +42,56 @@ type Request struct {
 
 // Response is the daemon query response.
 type Response struct {
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  string          `json:"error,omitempty"`
-	Kind   string          `json:"kind,omitempty"`
+	Result         json.RawMessage `json:"result,omitempty"`
+	Error          string          `json:"error,omitempty"`
+	Kind           string          `json:"kind,omitempty"`
+	Query          string          `json:"query,omitempty"`
+	Candidates     []graph.Node    `json:"candidates,omitempty"`
+	CandidateTotal int             `json:"candidate_total,omitempty"`
 }
 
 // RemoteError is an error returned by the daemon.
 type RemoteError struct {
-	Kind    string
-	Message string
+	Kind           string
+	Message        string
+	Query          string
+	Candidates     []graph.Node
+	CandidateTotal int
 }
 
 func (e *RemoteError) Error() string { return e.Message }
+
+// Ambiguity is the actionable payload for an ambiguous symbol query.
+type Ambiguity struct {
+	Query      string
+	Candidates []graph.Node
+	Total      int
+}
+
+// AmbiguityFromError extracts candidate nodes from an in-process ambiguity
+// error or its daemon wire form.
+func AmbiguityFromError(err error) (Ambiguity, bool) {
+	var amb *index.AmbiguousError
+	if errors.As(err, &amb) {
+		candidates, total := amb.BoundedCandidates(index.MaxAmbiguousCandidates)
+		return Ambiguity{Query: amb.Query, Candidates: candidates, Total: total}, true
+	}
+	var remote *RemoteError
+	if errors.As(err, &remote) && remote.Kind == "ambiguous" {
+		candidates := append([]graph.Node(nil), remote.Candidates...)
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+		total := remote.CandidateTotal
+		if total < len(candidates) {
+			total = len(candidates)
+		}
+		if len(candidates) > index.MaxAmbiguousCandidates {
+			candidates = candidates[:index.MaxAmbiguousCandidates]
+		}
+		query := remote.Query
+		return Ambiguity{Query: query, Candidates: candidates, Total: total}, true
+	}
+	return Ambiguity{}, false
+}
 
 // IsAmbiguous reports whether the remote error is an ambiguity error.
 func (e *RemoteError) IsAmbiguous() bool { return e.Kind == "ambiguous" }

@@ -248,7 +248,7 @@ func runQuery(args []string) error {
 	limit := fs.Int("limit", 0, "maximum results")
 	pathPrefix := fs.String("path-prefix", "", "document path prefix filter")
 	caseSensitive := fs.Bool("case-sensitive", false, "case-sensitive exact search")
-	all := fs.Bool("all", false, "return all exact occurrences")
+	all := fs.Bool("all", false, "return all exact occurrences up to the output cap")
 	candidateLimit := fs.Int("candidate-limit", 0, "candidates per retriever before fusion")
 	includeUncurated := fs.Bool("include-uncurated", false, "include paths outside the curated selection")
 	noRerank := fs.Bool("no-rerank", false, "skip reranking")
@@ -536,6 +536,9 @@ func printExact(res index.ExactResult) {
 		return
 	}
 	fmt.Printf("Total: %d\n", res.Total)
+	if res.Limit > 0 {
+		fmt.Printf("Returned: %d (limit: %d, max: %d)\n", res.Returned, res.Limit, res.MaxLimit)
+	}
 	for _, h := range res.Hits {
 		loc := fmt.Sprintf("%s:L%d:C%d", h.Path, h.Line, h.Column)
 		if h.Heading != "" {
@@ -544,7 +547,11 @@ func printExact(res index.ExactResult) {
 		fmt.Printf("- %s\n  %s\n", loc, h.Snippet)
 	}
 	if res.Truncated {
-		fmt.Println("Results truncated; use --all or a higher --limit.")
+		if res.MaxLimit > 0 && res.Limit >= res.MaxLimit {
+			fmt.Printf("Results truncated at the output cap of %d; narrow the query or use --path-prefix.\n", res.MaxLimit)
+		} else {
+			fmt.Println("Results truncated; use --all or a higher --limit.")
+		}
 	}
 }
 

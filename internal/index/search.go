@@ -165,17 +165,35 @@ func (e *Engine) SearchLexical(query string, opts LexicalOptions) LexicalResult 
 	return res
 }
 
+// DefaultExactLimit is the default number of literal hits returned.
+const DefaultExactLimit = 50
+
+// MaxExactLimit is the maximum number of literal hits one search may return.
+const MaxExactLimit = 1000
+
+// exactLimit applies the requested exact-search bound, clamping to the cap.
+func exactLimit(opts ExactOptions) int {
+	if opts.All {
+		return MaxExactLimit
+	}
+	if opts.Limit <= 0 {
+		return DefaultExactLimit
+	}
+	if opts.Limit > MaxExactLimit {
+		return MaxExactLimit
+	}
+	return opts.Limit
+}
+
 // SearchExact finds literal substring occurrences across document chunks.
 func (e *Engine) SearchExact(query string, opts ExactOptions) ExactResult {
-	res := ExactResult{Query: query, CaseSensitive: opts.CaseSensitive, Hits: []ExactHit{}}
+	limit := exactLimit(opts)
+	res := ExactResult{
+		Query: query, CaseSensitive: opts.CaseSensitive,
+		Limit: limit, MaxLimit: MaxExactLimit, Hits: []ExactHit{},
+	}
 	if query == "" || len(e.chunks) == 0 {
 		return res
-	}
-	limit := opts.Limit
-	if opts.All {
-		limit = 100000
-	} else if limit <= 0 {
-		limit = 50
 	}
 	needle := query
 	if !opts.CaseSensitive {
@@ -211,8 +229,6 @@ func (e *Engine) SearchExact(query string, opts ExactOptions) ExactResult {
 					Line: line, Column: col, Match: match, Snippet: exactSnippet(ch.Text, abs, len(needle)),
 					ChunkID: ch.ID,
 				})
-			} else {
-				res.Truncated = true
 			}
 			searchFrom = abs + len(needle)
 			if searchFrom >= len(hay) {
@@ -220,6 +236,8 @@ func (e *Engine) SearchExact(query string, opts ExactOptions) ExactResult {
 			}
 		}
 	}
+	res.Returned = len(res.Hits)
+	res.Truncated = res.Total > res.Returned
 	return res
 }
 

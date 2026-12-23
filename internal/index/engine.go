@@ -100,10 +100,28 @@ func bare(s string) string {
 	return s
 }
 
+// MaxAmbiguousCandidates bounds the candidates returned for an ambiguous query.
+const MaxAmbiguousCandidates = 20
+
 // AmbiguousError reports a query that matched multiple nodes.
 type AmbiguousError struct {
 	Query      string
 	Candidates []graph.Node
+}
+
+// BoundedCandidates returns at most limit candidates sorted by node ID along
+// with the total number of matches. A limit <= 0 uses MaxAmbiguousCandidates.
+func (e *AmbiguousError) BoundedCandidates(limit int) ([]graph.Node, int) {
+	if limit <= 0 {
+		limit = MaxAmbiguousCandidates
+	}
+	total := len(e.Candidates)
+	sorted := append([]graph.Node(nil), e.Candidates...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	if len(sorted) > limit {
+		sorted = sorted[:limit]
+	}
+	return sorted, total
 }
 
 func (e *AmbiguousError) Error() string {

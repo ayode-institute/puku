@@ -270,7 +270,10 @@ type ExactHit struct {
 type ExactResult struct {
 	Query         string     `json:"query"`
 	CaseSensitive bool       `json:"case_sensitive"`
+	Limit         int        `json:"limit"`
+	MaxLimit      int        `json:"max_limit"`
 	Total         int        `json:"total"`
+	Returned      int        `json:"returned"`
 	Truncated     bool       `json:"truncated,omitempty"`
 	Hits          []ExactHit `json:"hits"`
 }

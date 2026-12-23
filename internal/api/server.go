@@ -160,7 +160,13 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusNotFound
 		}
 		s.logf("query op=%s root=%s error=%v", req.Op, req.Root, err)
-		writeJSON(w, status, Response{Error: err.Error(), Kind: ClassifyError(err)})
+		resp := Response{Error: err.Error(), Kind: ClassifyError(err)}
+		var amb *index.AmbiguousError
+		if errors.As(err, &amb) {
+			resp.Query = amb.Query
+			resp.Candidates, resp.CandidateTotal = amb.BoundedCandidates(index.MaxAmbiguousCandidates)
+		}
+		writeJSON(w, status, resp)
 		return
 	}
 	raw, err := json.Marshal(result)

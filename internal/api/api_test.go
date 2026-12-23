@@ -256,3 +256,68 @@ func TestDaemonProviderIntegration(t *testing.T) {
 		t.Fatal("daemon did not stop")
 	}
 }
+
+func TestDaemonAmbiguityCandidates(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	for _, rel := range []string{"sql/a.sql", "sql/b.sql"} {
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := "CREATE TABLE users (id INT);\nCREATE PROCEDURE refresh_users()\nBEGIN\n  SELECT * FROM users;\nEND;\n"
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := index.Build(index.Options{Home: home, Root: root}); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(shortTempDir(t), "puku-amb.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(home)
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ctx, socket) }()
+	client, err := NewClient(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := client.Health(ctx); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon did not start: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, err = client.Do(ctx, Request{Op: "callers", Root: root, Symbol: "refresh_users", Depth: 1})
+	var remote *RemoteError
+	if !errors.As(err, &remote) || !remote.IsAmbiguous() {
+		t.Fatalf("ambiguous error = %v", err)
+	}
+	if remote.Query != "refresh_users" || remote.CandidateTotal != 2 || len(remote.Candidates) != 2 {
+		t.Fatalf("remote ambiguity = %+v", remote)
+	}
+	wantIDs := []string{"sql/a.sql#refresh_users", "sql/b.sql#refresh_users"}
+	for i, candidate := range remote.Candidates {
+		if candidate.ID != wantIDs[i] || candidate.Kind != "sql_procedure" || candidate.File == "" || candidate.Line < 1 {
+			t.Fatalf("candidate %d = %+v", i, candidate)
+		}
+	}
+	amb, ok := AmbiguityFromError(err)
+	if !ok || amb.Total != 2 || amb.Query != "refresh_users" || len(amb.Candidates) != 2 {
+		t.Fatalf("AmbiguityFromError = %+v ok=%v", amb, ok)
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("daemon shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+}

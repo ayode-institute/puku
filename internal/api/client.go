@@ -82,7 +82,10 @@ func (c *Client) Do(ctx context.Context, req Request) (json.RawMessage, error) {
 		return nil, fmt.Errorf("decode daemon response: %w", err)
 	}
 	if out.Error != "" {
-		return nil, &RemoteError{Kind: out.Kind, Message: out.Error}
+		return nil, &RemoteError{
+			Kind: out.Kind, Message: out.Error,
+			Query: out.Query, Candidates: out.Candidates, CandidateTotal: out.CandidateTotal,
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("daemon status %d", resp.StatusCode)

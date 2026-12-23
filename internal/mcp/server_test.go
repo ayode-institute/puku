@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/ayode-institute/puku/internal/api"
+	"github.com/ayode-institute/puku/internal/graph"
+	"github.com/ayode-institute/puku/internal/index"
 )
 
 type fakeQuerier struct {
@@ -265,5 +267,93 @@ func TestServerDiscoverAndModernResults(t *testing.T) {
 	callResult := resps[2]["result"].(map[string]any)
 	if callResult["resultType"] != "complete" || callResult["isError"] != false {
 		t.Fatalf("modern tools/call = %+v", callResult)
+	}
+}
+
+func toolTextPayload(t *testing.T, result map[string]any) map[string]any {
+	t.Helper()
+	content := result["content"].([]any)
+	text := content[0].(map[string]any)["text"].(string)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+		t.Fatalf("payload %q: %v", text, err)
+	}
+	return payload
+}
+
+func TestAmbiguousToolCallReturnsCandidates(t *testing.T) {
+	q := &fakeQuerier{err: &index.AmbiguousError{
+		Query: "Same",
+		Candidates: []graph.Node{
+			{ID: "b.go#Same", Label: "Same", Kind: "function", File: "b.go", Line: 3},
+			{ID: "a.go#Same", Label: "Same", Kind: "function", File: "a.go", Line: 3},
+		},
+	}}
+	resps := runMCP(t, q, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_graph_explain","arguments":{"symbol":"Same"}}}`+"\n")
+	if len(resps) != 1 {
+		t.Fatalf("responses = %d", len(resps))
+	}
+	result := resps[0]["result"].(map[string]any)
+	if result["isError"] != true {
+		t.Fatalf("expected isError: %+v", result)
+	}
+	payload := toolTextPayload(t, result)
+	if payload["kind"] != "ambiguous" || payload["query"] != "Same" {
+		t.Fatalf("payload = %+v", payload)
+	}
+	candidates, ok := payload["candidates"].([]any)
+	if !ok || len(candidates) != 2 {
+		t.Fatalf("candidates = %+v", payload["candidates"])
+	}
+	first := candidates[0].(map[string]any)
+	if first["id"] != "a.go#Same" || first["label"] != "Same" || first["kind"] != "function" {
+		t.Fatalf("first candidate = %+v", first)
+	}
+	if total, _ := payload["candidate_total"].(float64); int(total) != 2 {
+		t.Fatalf("candidate_total = %v", payload["candidate_total"])
+	}
+	hint, _ := payload["hint"].(string)
+	if !strings.Contains(hint, "a.go#Same") {
+		t.Fatalf("hint = %q", hint)
+	}
+	structured, ok := result["structuredContent"].(map[string]any)
+	if !ok || structured["kind"] != "ambiguous" {
+		t.Fatalf("structuredContent = %+v", result["structuredContent"])
+	}
+}
+
+func TestToolDescriptionsDocumentLimits(t *testing.T) {
+	defs := toolDefinitions()
+	byName := map[string]map[string]any{}
+	for _, def := range defs {
+		name, _ := def["name"].(string)
+		byName[name] = def
+	}
+	exact, ok := byName["search_exact"]
+	if !ok {
+		t.Fatal("search_exact missing")
+	}
+	description, _ := exact["description"].(string)
+	if !strings.Contains(description, "50") || !strings.Contains(description, "1000") {
+		t.Fatalf("search_exact description = %q", description)
+	}
+	props := exact["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	limitDesc, _ := props["limit"].(map[string]any)["description"].(string)
+	if !strings.Contains(limitDesc, "default 50") || !strings.Contains(limitDesc, "1000") {
+		t.Fatalf("limit description = %q", limitDesc)
+	}
+	allDesc, _ := props["all"].(map[string]any)["description"].(string)
+	if !strings.Contains(allDesc, "1000") {
+		t.Fatalf("all description = %q", allDesc)
+	}
+	for _, name := range []string{"code_graph_callers", "code_graph_affected", "code_graph_explain"} {
+		def, ok := byName[name]
+		if !ok {
+			t.Fatalf("%s missing", name)
+		}
+		symbolDesc, _ := def["inputSchema"].(map[string]any)["properties"].(map[string]any)["symbol"].(map[string]any)["description"].(string)
+		if !strings.Contains(symbolDesc, "candidate") || !strings.Contains(symbolDesc, "node id") {
+			t.Fatalf("%s symbol description = %q", name, symbolDesc)
+		}
 	}
 }
