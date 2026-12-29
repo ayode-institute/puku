@@ -404,6 +404,10 @@ hint to retry with a candidate `id`.
   current commit. Uncommitted edits are reported by `dirty` but do not force a
   refresh.
 
+## Configuration files
+
+Puku's repository-local configuration remains `.puku.json` in each indexed repository. Puku has no user-level configuration file; if a future user-level configuration file is added, it belongs under `$XDG_CONFIG_HOME/puku/` (default `~/.config/puku/`), with `config.json` as the primary file. Runtime socket and cache locations remain controlled by `PUKU_SOCKET`, `PUKU_HOME`, and the XDG runtime/cache variables.
+
 ## Storage and safety
 
 - Cache home: `$PUKU_HOME`, otherwise `$XDG_CACHE_HOME/puku`, otherwise
