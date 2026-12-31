@@ -10,8 +10,8 @@ https://ayode.institute
 
 Puku is a local code-graph index and query service for source repositories. It
 builds a persistent graph of files, symbols, calls, references, imports, and
-methods, then serves dependency queries through a CLI, a local daemon, and a
-stdio MCP server.
+methods, then serves dependency queries through a CLI, a local daemon, and an
+MCP server over stdio or Streamable HTTP.
 
 Puku owns indexing and query execution once, instead of requiring every
 repository and agent workflow to implement its own graph builder. It also
@@ -34,6 +34,7 @@ and local daemon socket.
 - [Index lifecycle](#index-lifecycle)
 - [Query commands](#query-commands)
 - [MCP server and daemon](#mcp-server-and-daemon)
+- [Configuration files](#configuration-files)
 - [Storage and safety](#storage-and-safety)
 - [Supported languages](#supported-languages)
 - [Implementation plan](#implementation-plan)
@@ -55,7 +56,8 @@ The current implementation includes:
   hybrid rank fusion, and local reranking
 - repository-local MCP providers with namespaced tools, failure isolation, and
   commit/config-keyed result caching
-- a local Unix-socket daemon and a thin stdio MCP server
+- a local Unix-socket daemon and a thin MCP server (stdio, or Streamable HTTP
+  with `--listen`)
 
 ## Install
 
@@ -104,9 +106,10 @@ All four accept `--json` and `--home DIR`.
 - `status` reports existence, file/node/edge counts, build commit, current
   commit, dirty state, and staleness.
 
-File discovery uses `git ls-files -co --exclude-standard` when available and
-falls back to a deterministic filesystem walk. Ignored/generated/vendor
-directories, binary files, and files larger than 4 MiB are skipped.
+File discovery uses `git ls-files -co --exclude-standard` when git succeeds;
+the fallback deterministic filesystem walk skips only its built-in
+ignored/vendor directory set and does not parse `.gitignore`. Files larger than
+4 MiB are skipped; binary files are excluded and reported as extraction warnings.
 
 ## Query commands
 
@@ -122,8 +125,8 @@ puku query lexical   <query> [--path-prefix DIR] [--limit N]
 puku query exact     <query> [--path-prefix DIR] [--case-sensitive] [--limit N] [--all]
 puku query structure <path>
 puku query related   <path> [--depth N]
-puku query semantic  <query> [--path-prefix DIR] [--limit N]
-puku query hybrid    <query> [--path-prefix DIR] [--limit N] [--candidate-limit N] [--no-rerank]
+puku query semantic  <query> [--path-prefix DIR] [--limit N] [--include-uncurated]
+puku query hybrid    <query> [--path-prefix DIR] [--limit N] [--candidate-limit N] [--include-uncurated] [--no-rerank]
 ```
 
 Top-level aliases `puku affected`, `puku callers`, `puku callees`,
@@ -147,27 +150,36 @@ Query flags:
 - `--include-uncurated` — include paths outside the curated selection
 - `--no-rerank` — skip reranking and use fused rank order
 
-`affected` performs a reverse traversal over dependency relations (calls,
-references, imports, embeddings/inheritance, and related relations) and
-defaults to depth 2. `callers`, `callees`, and `references` default to depth 1.
-For type/class seeds, `affected` also seeds member methods so callers of a
-method are reachable from the owner type.
+`affected` performs a reverse traversal over dependency relations and defaults
+to depth 2 in the CLI; the MCP/HTTP/daemon path applies depth 1 when `depth` is
+omitted or below 1. The default affected relation set is `calls`,
+`indirect_call`, `references`, `imports`, `imports_from`, `dynamic_import`,
+`re_exports`, `inherits`, `extends`, `implements`, `uses`, `mixes_in`, `embeds`,
+and `requires`; a custom `--relation`/`relations` list replaces that default.
+`callers`, `callees`, and `references` default to depth 1. For type/class seeds,
+`affected` also seeds member methods so callers of a method are reachable from
+the owner type.
 
 Symbol resolution accepts a node ID, exact label, bare callable name (with or
-without trailing `()`), file path, or unique substring. An ambiguous query
-returns the candidate nodes (id, label, kind, file, and line) instead of
-guessing; retrying with one candidate's `id` resolves it.
+without trailing `()`), file path, or unique substring. In the CLI an ambiguous
+query exits 1 with an error naming up to 8 `label (id)` candidates; in MCP and
+the daemon HTTP API an ambiguous query returns the structured candidate nodes
+(id, label, kind, file, and line) instead of guessing, and retrying with one
+candidate's `id` resolves it.
 
 Document search details:
 
-- `lexical` uses BM25 over heading-aware chunks with identifier/camel-case
-  tokenization. It returns ranked chunks with path, heading breadcrumb, line
-  range, score, and snippet.
-- `exact` performs literal substring matching (case-insensitive by default) and
-  returns path, heading breadcrumb, line, column, match, and snippet. The
-  default limit is 50 and the maximum is 1000; `--all` opts into the maximum.
-  Results report `total` (every in-scope match), `returned`, `limit`,
-  `max_limit`, and `truncated`.
+- `lexical` uses BM25 over all stored chunks — heading-aware document chunks
+  and declaration-aware code chunks — with identifier/camel-case tokenization.
+  It returns ranked chunks with path, kind/language/symbol when applicable,
+  heading breadcrumb, line range, score, snippet, and chunk id.
+- `exact` performs literal substring matching (case-insensitive by default) over
+  all stored document and code chunks and returns path, kind/language/symbol
+  when applicable, heading breadcrumb, line, column, match, and snippet. The
+  default limit is 50 and the maximum is 1000; `--all`/`all` overrides `limit`
+  and returns up to the 1000-hit output cap, while the scan still visits every
+  in-scope occurrence to compute `total`. Results report `total`, `returned`,
+  `limit`, `max_limit`, and `truncated` (the JSON omits `truncated` when false).
 - `structure` returns a document's headings (with level and line) plus outgoing
   and incoming links.
 - `related` traverses document links in both directions.
@@ -205,10 +217,14 @@ Semantic and hybrid queries operate over **curated** document and code chunks.
 ```
 
 `curated_paths` is an allowlist when non-empty; `exclude_paths` always wins.
-Patterns support literal paths, directory prefixes, `/**` suffixes, and simple
-`*`/`?` path globs. Lexical and exact search still index all extracted chunks;
-semantic and hybrid search filter to the curated selection unless
-`--include-uncurated` is passed.
+Patterns support literal paths (matching the exact path or a directory prefix),
+`**/` prefixes, `/**` directory suffixes, `*`/`?` single-segment `path.Match`
+globs, and `[...]` character classes; malformed globs match nothing. Lexical and
+exact search still index all extracted chunks; semantic and hybrid search filter
+to the curated selection unless `--include-uncurated` is passed. Curation
+settings are snapshotted into the index during `puku index build`/`refresh`, so
+editing `.puku.json` curation requires an index refresh or rebuild (provider
+changes are re-read separately by the daemon).
 
 Embeddings and reranking are local by default:
 
@@ -217,7 +233,11 @@ Embeddings and reranking are local by default:
 - **Reranker:** deterministic local overlap/phrase reranker
   (`local-overlap-v1`).
 
-To use a local neural embedding or reranker server, set:
+Setting `PUKU_EMBEDDING_URL` selects an HTTP embedding endpoint (otherwise
+`PUKU_EMBEDDING_MODEL` is ignored); setting `PUKU_RERANK_URL` selects an HTTP
+rerank endpoint. When the corresponding model variable is empty, the HTTP
+model defaults internally to `http:default` for embeddings and `http:<model>`
+(with model `default`) for reranking:
 
 ```sh
 PUKU_EMBEDDING_URL=http://127.0.0.1:8080/v1/embeddings
@@ -227,13 +247,13 @@ PUKU_RERANK_MODEL=local-reranker-model
 ```
 
 The embedding endpoint accepts an OpenAI-compatible request
-`{"model": "...", "input": ["..."]}` and returns either
-`data[].embedding` or an `embeddings` array. The rerank endpoint accepts
-`{"model": "...", "query": "...", "documents": [...]}` and returns either
-`results` entries with `index` and `relevance_score`/`score`, or a `scores`
-array. Changing the embedding model or dimension requires
-`puku index refresh` or `puku index rebuild`; unchanged chunk vectors are reused
-by content hash during refresh.
+`{"model": "...", "input": ["..."]}` and returns `data[].embedding` (or a
+top-level `embedding` for one input), or an `embeddings` array. The rerank
+endpoint accepts `{"model": "...", "query": "...", "documents": [...]}` and
+returns either `results` entries with `index` and `relevance_score`/`score`, or
+a `scores` array whose length matches the document count. Changing the embedding
+model or dimension requires `puku index refresh` or `puku index rebuild`;
+unchanged chunk vectors are reused by content hash during refresh.
 
 ## Repository-local MCP providers
 
@@ -260,34 +280,54 @@ same `.puku.json`:
 Provider rules:
 
 - `id` matches `[A-Za-z0-9_-]+` and is unique.
-- `protocol` is `1` when present.
-- `transport` is `mcp-http` (the default).
-- `command` is started with the worktree as its working context; relative
-  executables resolve against the parent directory of `working_directory`, and
-  `{addr}` is replaced with a free loopback `127.0.0.1:<port>` address.
+- `protocol` is `1` when present (absent, `0`, and `1` are accepted; other
+  values are refused).
+- `transport` is `mcp-http` (or its alias `http`).
+- `command` is started with the worktree as its working context by default, or
+  with `working_directory` as its cwd when set (relative to the worktree root,
+  or absolute). A relative executable containing a path separator resolves
+  inside that working directory, not its parent; a bare program name uses
+  `PATH`. Command transport requires `{addr}` somewhere in `command`, replaced
+  with a free loopback `127.0.0.1:<port>` address.
 - `working_directory` is relative to the worktree root (or absolute).
 - `url` can point to an already-running MCP HTTP endpoint instead of launching a
-  command; `/mcp` is expected at that URL.
+  command; the URL is used verbatim (typically it must already end in `/mcp`).
+  If both `url` and `command` are present, `url` is used.
 - `tools` is an optional allowlist of provider tool names.
+- A provider must declare `command` or `url`.
 
 Each exposed tool is namespaced as `provider.<id>.<tool>` and appears in the MCP
 `tools/list` result alongside Puku's built-in tools. Provider results are passed
 through as MCP tool results, including `content`, `structuredContent`, and
-`isError`. A failing provider is reported by `provider_status` and does not
-prevent built-in tools or other providers from working.
+`isError` (an object with `content` is passed through unchanged; anything else
+is wrapped as text content with `isError: false`). A failing provider is reported
+by `provider_status` and does not prevent built-in tools or other providers from
+working. `provider_status` returns `{"tools":[...],"providers":[...]}` with each
+provider's `id`, `transport`, optional `command`, `state` (`ready` or `error`),
+`error`, and declared `tools`; it starts configured providers to determine
+readiness.
 
-Provider calls are cached in daemon memory for clean worktrees using a key over
-the git HEAD commit, `.puku.json` content hash, provider specification, tool
-name, canonical arguments, and provider executable size/mtime. Dirty worktrees
-bypass the cache. Index config changes are detected on the next daemon request.
+Provider calls are cached in daemon memory only for clean worktrees with a
+valid git HEAD. The key covers the HEAD commit, provider config content hash,
+provider specification, provider id, tool name, canonical arguments, and the
+`command[0]` executable path/size/mtime when that executable can be stat'd.
+Dirty or non-git worktrees bypass the cache, and the cache resets when it
+reaches 256 entries. Provider definition changes in `.puku.json` are detected by
+the daemon on the next request (via file mtime/size); curation config changes
+require an index refresh or rebuild instead.
 
 CLI commands:
 
 ```sh
 puku provider list [path] --json
 puku provider status [path] --json
-puku provider call <provider>.<tool> '<json-arguments>' --worktree PATH
+puku provider call provider.<id>.<tool> '<json-arguments>' --worktree PATH
 ```
+
+`puku provider list|status|call` accept `--home`, `--root`, `--worktree`,
+`--json`, and `--arguments`; for `call`, a positional JSON argument overrides
+`--arguments`, and absent arguments default to `{}` (`--json` is accepted but
+ignored by `call`).
 
 The daemon API also exposes `provider_tools` and `provider_call` operations, and
 the MCP server exposes a `provider_status` tool for readiness/diagnostics.
@@ -300,14 +340,35 @@ without `--listen` it speaks stdio and attaches to the running daemon, auto-
 starting one when none is reachable. With `--listen ADDR` it serves Streamable
 HTTP instead: `GET /` is the readiness endpoint and `POST /mcp` accepts JSON-RPC.
 The HTTP mode uses puku's local index store directly and is the transport used
-by Hartebeest-managed steps. The MCP server also answers `server/discover` for
-protocol revision 2026-07-28 while keeping the legacy `initialize` handshake for
-older clients.
+by Hartebeest-managed steps. The HTTP handler and stdio server share the same
+JSON-RPC dispatcher and support `initialize`, `server/discover`, `ping`,
+`tools/list` and `tools/call`. `server/discover` advertises protocol revision
+`2026-07-28` (with `resultType: complete`, capabilities, server info,
+`ttlMs: 300000` and `cacheScope: public`), and the legacy `initialize` handshake
+echoes the client's requested `protocolVersion` or defaults to `2024-11-05`
+without validating supported versions. A request whose params carry
+`_meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"` receives
+modern result decoration (`resultType: complete` and a server-info `_meta`);
+`tools/list` additionally adds `ttlMs: 0` and `cacheScope: private`. Notifications
+(missing or null id) produce no response; malformed JSON returns JSON-RPC
+`-32700`, unknown methods `-32601`, and invalid params, invalid arguments or an
+unknown tool `-32602`.
+
+HTTP transport details: `GET` and `HEAD` on `/` serve readiness; `POST` on
+`/mcp` is the only RPC endpoint; other methods return `405` and unknown paths
+`404`. A foreign `Origin` header is rejected with `403` unless empty, localhost,
+or a loopback IP origin. Request bodies are capped at 8 MiB; an empty body
+returns `400`; JSON-RPC notifications return `202 Accepted`. The
+`MCP-Protocol-Version` response header comes from the request header, otherwise
+the request `_meta` protocol version, otherwise `2025-06-18`. The HTTP mode is a
+stateless POST JSON-RPC transport: it has no SSE stream, session id, or
+`GET /mcp` stream. `puku mcp --listen` with an empty address binds
+`127.0.0.1:0`.
 
 Daemon lifecycle commands:
 
 ```sh
-puku mcp [--listen 127.0.0.1:PORT] [--worktree PATH] [--home DIR]
+puku mcp [--listen 127.0.0.1:PORT] [--worktree PATH] [--root PATH] [--socket PATH] [--home DIR] [--no-autostart]
 puku daemon run       [--socket PATH] [--home DIR]
 puku daemon start     [--socket PATH] [--home DIR] [--json]
 puku daemon stop      [--socket PATH] [--home DIR] [--timeout SECONDS]
@@ -317,11 +378,21 @@ puku daemon status    [--socket PATH] [--home DIR] [--json]
 puku daemon logs      [--socket PATH] [--home DIR] [--lines N] [--follow]
 ```
 
-`daemon run` is the foreground process for service managers. `daemon start`
-and the MCP auto-start path use an exclusive start lock, then a detachable
-`daemon run` process acquires the lifetime PID lock (`<socket>.pid`, held with
-`flock`) before binding the socket. Concurrent starts therefore converge on one
-daemon. `daemon status` exits non-zero when the daemon is not running.
+`puku mcp --no-autostart` suppresses daemon auto-start while still creating the
+stdio client. `daemon run` is the foreground process for service managers.
+`daemon start` and the MCP auto-start path use an exclusive start lock
+(`<socket>.start.lock`), then a detachable `daemon run` process acquires the
+lifetime PID lock (`<socket>.pid`, held with `flock`) before binding the socket.
+Concurrent starts therefore converge on one daemon. `daemon status` exits
+non-zero when the daemon is not running; its JSON fields are `running`, `pid`,
+`socket`, `home`, `log_dir`, `version`, `started_at`, `stale`, and `error`.
+`daemon start --json` returns `{"status":...,"started":...}`. `daemon logs`
+defaults to 200 lines and prints the selected log path before its content.
+
+The daemon serves HTTP over its Unix socket at `GET /health` and `POST /v1/query`;
+`/v1/query` accepts the JSON request/response envelope used for query and
+provider operations. `provider_tools` and `provider_call` are available through
+that daemon API.
 
 Default socket: `$PUKU_SOCKET`, otherwise `$XDG_RUNTIME_DIR/puku/puku.sock`,
 otherwise `$PUKU_HOME/puku.sock`. Socket, PID, and log files use user-only
@@ -342,8 +413,9 @@ The daemon writes its lifecycle and errors to `daemon.log`; each repository-loca
 provider subprocess writes stdout/stderr to `provider-<id>-<worktree-key>.log`
 in the active daemon log directory. Each MCP session writes to its own
 `mcp-<timestamp>-<pid>/mcp.log`; MCP stdout remains strictly JSON-RPC. Direct
-`puku provider ...` CLI invocations use
-`<cache-home>/providers/provider-<id>-<worktree-key>.log`.
+`puku provider ...` CLI invocations and HTTP MCP mode (`puku mcp --listen`, which
+starts providers in-process without a daemon log directory) write provider logs
+to `<cache-home>/providers/provider-<id>-<worktree-key>.log`.
 
 Example MCP client configuration:
 
@@ -360,68 +432,101 @@ Example MCP client configuration:
 
 MCP tools:
 
-| Tool | Purpose |
-|---|---|
-| `code_graph_affected` | Reverse dependency traversal from a symbol |
-| `code_graph_callers` | Reverse call traversal |
-| `code_graph_callees` | Forward call traversal |
-| `code_graph_references` | Reverse reference traversal |
-| `code_graph_symbol` | Ranked symbol search |
-| `code_graph_explain` | Node details and incident edges |
-| `code_graph_path` | Shortest undirected path between two nodes |
-| `code_graph_status` | Index presence and staleness |
-| `search_lexical` | BM25 lexical search over document chunks |
-| `search_exact` | Literal substring search with line/column hits, limit metadata, and `all` up to the cap |
-| `docs_structure` | Document headings and outgoing/incoming links |
-| `docs_related` | Linked documents in either direction |
-| `search_semantic` | Local embedding similarity over curated chunks |
-| `search_hybrid` | Lexical + semantic fusion with local reranking |
-| `provider_status` | Repository-local provider readiness and errors |
-| `provider.<id>.<tool>` | Dynamically exposed provider tools from `.puku.json` |
+Every built-in tool schema is an object with `additionalProperties: false` and
+accepts an optional `worktree` string to override the bound worktree for that
+call. Successful built-in tool results use the MCP envelope
+`{"content":[{"type":"text","text":"<JSON result>"}],"isError":false}` with no
+`structuredContent`. Errors return `isError: true` with JSON text carrying
+`{"error":...,"kind":...}`; ambiguous symbol errors additionally include
+`structuredContent` with `error`, `kind: "ambiguous"`, `query`, `candidates`,
+`candidate_total`, and `hint` (up to 20 candidate `graph.Node` objects sorted by
+id, each with id, label, kind, and optional file, line, package, language,
+callable, and level). Provider tools pass through the provider's `content`,
+`structuredContent`, and `isError` when the result object has `content`;
+otherwise the result is wrapped as text content with `isError: false`.
 
-Every tool accepts an optional `worktree` argument to override the bound
-worktree for that call. Tool results are JSON text content carrying node and
-edge provenance (file, line, relation). Ambiguous symbol queries keep
-`isError: true` and return up to 20 candidate nodes (id, label, kind, file,
-line, and total count) in both the text content and `structuredContent`, plus a
-hint to retry with a candidate `id`.
+| Tool | Arguments | Result and purpose |
+|---|---|---|
+| `code_graph_affected` | `symbol` (required); optional `relations` (string array), `depth` (integer >= 1; CLI default 2, MCP/daemon effective default 1), `worktree` | `{query, seed, relations, depth, hits:[{node, depth, relation, via_file?, via_line?, direction?}]}` — reverse dependency traversal from a symbol; `relations` replaces the default relation set |
+| `code_graph_callers` | `symbol` (required); optional `depth` (default 1), `worktree` | `{query, seed, relations, depth, hits}` — reverse call traversal |
+| `code_graph_callees` | `symbol` (required); optional `depth` (default 1), `worktree` | `{query, seed, relations, depth, hits}` — forward call traversal |
+| `code_graph_references` | `symbol` (required); optional `depth` (default 1), `worktree` | `{query, seed, relations, depth, hits}` — reverse reference traversal |
+| `code_graph_symbol` | `query` (required); optional `limit` (engine default 50), `worktree` | `{query, matches:[Node]}` — ranked symbol search by name, label, or file path |
+| `code_graph_explain` | `symbol` (required); optional `worktree` | `{query, node, incoming, outgoing}` — node details and immediate incoming/outgoing edges |
+| `code_graph_path` | `from`, `to` (required); optional `worktree` | `{from, to, found, steps?}` — shortest undirected path between two nodes |
+| `code_graph_status` | optional `worktree` | `StatusInfo` (`root`, `index_path`, `exists`, schema/build/commit/dirty/staleness, counts, embedding metadata, warnings) — index presence and staleness |
+| `search_lexical` | `query` (required); optional `path_prefix`, `limit` (default 10), `worktree` | `{query, terms, total, hits}` — BM25 lexical search over all stored document and code chunks (hits include path, chunk kind/language/symbol, heading info, line range, score, snippet, chunk id) |
+| `search_exact` | `query` (required); optional `path_prefix`, `case_sensitive` (default false), `limit` (default 50, capped at 1000), `all` (boolean), `worktree` | `{query, case_sensitive, limit, max_limit, total, returned, truncated?, hits}` — literal substring search over all stored document and code chunks; `all` overrides `limit` and returns up to 1000 hits while the scan still counts all matches; JSON omits `truncated` when false |
+| `docs_structure` | `path` (required); optional `worktree` | `{query, file, headings, outgoing_links, incoming_links}` — document headings and links |
+| `docs_related` | `path` (required); optional `depth` (default 1), `worktree` | `{query, seed, relations, depth, hits}` — linked documents in either direction |
+| `search_semantic` | `query` (required); optional `path_prefix`, `limit` (default 10), `include_uncurated` (boolean), `worktree` | `{query, model?, total, hits}` — local embedding similarity over curated document and code chunks |
+| `search_hybrid` | `query` (required); optional `path_prefix`, `limit` (default 10), `candidate_limit` (default 50), `include_uncurated` (boolean), `no_rerank` (boolean), `worktree` | `{query, embedding_model?, rerank_model?, total, hits}` — lexical + semantic fusion with local reranking and per-retriever scores |
+| `provider_status` | optional `worktree` | `{tools:[{name, description?, inputSchema}], providers:[{id, transport, command?, state, error?, tools}]}` — starts configured providers to report readiness or errors |
+| `provider.<id>.<tool>` | Provider-defined arguments | Dynamically exposed provider tool from `.puku.json`; input schema and description come from the provider; result is provider content passed through or wrapped as text |
+
+Symbol arguments accept a node id, exact label, bare callable name, file path,
+or unique substring. Ambiguous symbol queries return the candidate payload
+described above instead of guessing; retry with one candidate's `id`.
 
 ### Result limits and freshness
 
 - `search_exact` returns 50 hits by default and never more than 1000; the MCP
-  `all` argument opts into the 1000-hit cap rather than an unbounded scan. The
-  result carries `total` (every in-scope match), `returned`, `limit`,
-  `max_limit`, and `truncated`, so callers can tell a complete result from a
-  capped one.
+  `all` argument overrides `limit` and opts into the 1000-hit output cap rather
+  than an unbounded result, while the scan still traverses all in-scope chunks
+  to count `total`. The result carries `total` (every in-scope match),
+  `returned`, `limit`, `max_limit`, and `truncated` (omitted from JSON when
+  false), so callers can tell a complete result from a capped one.
 - In HTTP MCP mode, `GET /` reports `ready` and an `index` snapshot (`exists`,
-  `stale`, `built_at`, `built_at_commit`, `current_commit`, `checked_at`) and
-  returns `503` when the index file is missing. Startup checks the index first:
-  a missing index is built, a stale index is refreshed once under the worktree
-  lock (concurrent startups therefore do not rebuild), and an unreadable or
-  unsupported index fails startup with a rebuild instruction. Live freshness is
+  `stale`, `built_at`, `built_at_commit`, `current_commit`, `checked_at`), plus
+  `name`, `version`, `mode: "mcp-http"`, `endpoint: "/mcp"`, and
+  `transport: "http"`. It returns `503` with `ready: false` when the index is
+  missing (`exists: false`) or stale (`stale: true`).
+- HTTP startup (`server.NewHandler`) checks the index first: a missing index is
+  built, a stale index is refreshed once under the worktree lock (concurrent
+  startups therefore do not rebuild), and an unreadable or unsupported index
+  fails startup with a rebuild instruction. The readiness snapshot's commit and
+  staleness fields are captured at startup; each readiness request only re-stats
+  the file and flips `exists: false`/`stale: true` if it disappeared. Stdio MCP
+  and daemon startup do not auto-build or refresh indexes. Live freshness is
   always available through `code_graph_status` or `puku index status`.
 - Staleness follows the index status rule: the build commit differs from the
-  current commit. Uncommitted edits are reported by `dirty` but do not force a
-  refresh.
+  current commit when both are non-empty (non-git or no-HEAD repositories are
+  never stale by commit); an unsupported index schema is a load/startup error
+  requiring rebuild, not `stale: true`. Uncommitted edits are reported by
+  `dirty` but do not force a refresh.
 
 ## Configuration files
 
-Puku's repository-local configuration remains `.puku.json` in each indexed repository. Puku has no user-level configuration file; if a future user-level configuration file is added, it belongs under `$XDG_CONFIG_HOME/puku/` (default `~/.config/puku/`), with `config.json` as the primary file. Runtime socket and cache locations remain controlled by `PUKU_SOCKET`, `PUKU_HOME`, and the XDG runtime/cache variables.
+Puku's repository-local configuration remains `.puku.json` in each indexed
+repository. Curation settings (`curated_paths`, `exclude_paths`) are snapshotted
+into the index and take effect at the next `puku index build`/`refresh`; provider
+settings are re-read by the daemon when `.puku.json` changes. Puku has no
+user-level configuration file; if a future user-level configuration file is
+added, it belongs under `$XDG_CONFIG_HOME/puku/` (default `~/.config/puku/`),
+with `config.json` as the primary file. Runtime socket and cache locations remain
+controlled by `PUKU_SOCKET`, `PUKU_HOME`, and the XDG runtime/cache variables.
 
 ## Storage and safety
 
 - Cache home: `$PUKU_HOME`, otherwise `$XDG_CACHE_HOME/puku`, otherwise
   `~/.cache/puku`.
-- One index directory per canonical worktree, keyed by a hash of its root.
+- One index directory per canonical worktree, keyed by the first 16 hex
+  characters of the SHA-256 of its root:
+  `<cache-home>/indexes/<key>/{index.json.gz,vectors.bin,lock}`.
 - Daemon/MCP logs: `<cache-home>/logs/daemon-<timestamp>-<pid>/` and
-  `<cache-home>/logs/mcp-<timestamp>-<pid>/`.
+  `<cache-home>/logs/mcp-<timestamp>-<pid>/`; HTTP MCP and direct CLI provider
+  logs live under `<cache-home>/providers/`.
 - Index data is gzip-compressed JSON with a schema version (currently 3) and
-  deterministic node/edge ordering. It stores code-graph nodes/edges, document
-  and code chunks, headings, document-link edges, curation config, and embedding
-  model metadata. Chunk vectors are stored in a compact binary `vectors.bin`
-  cache alongside the index and reused by content hash.
-- Writes are atomic (temporary file, sync, rename). A lock file serializes
-  build/refresh/rebuild operations for the same worktree.
+  deterministic node/edge ordering. It stores the root, build timestamps and
+  commit, dirty flag, module path, curation config, per-file hashes/extraction,
+  the code graph, document and code chunks, headings, document-link edges,
+  embedding model metadata, and extraction warnings; chunk vectors are stored in
+  a compact binary `vectors.bin` cache alongside the index and reused by content
+  hash.
+- Writes are atomic (temporary file, sync, rename). Build and refresh serialize
+  on `<indexdir>/lock`; rebuild removes the index directory including that lock
+  inode, so a concurrent rebuild can race a build or refresh. Reads and `status`
+  are not locked.
 - The daemon reloads a cached index when the index file changes.
 - Puku never modifies indexed repositories and never reads repository
   credentials.
