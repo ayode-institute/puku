@@ -103,8 +103,15 @@ All four accept `--json` and `--home DIR`.
 - `refresh` hashes the current file set, re-extracts only added or changed files,
   drops removed files, and re-resolves the graph.
 - `rebuild` removes the worktree's index directory and performs a fresh build.
-- `status` reports existence, file/node/edge counts, build commit, current
-  commit, dirty state, and staleness.
+- `status` reads only the small metadata component and reports existence,
+  component counts, build commit, current commit, dirty state, index size, and
+  staleness. It never decodes the graph, chunk text, or vectors.
+- Query commands load only the index components they need: code-graph and
+  document-structure queries load topology, lexical/exact queries load file and
+  chunk data, and semantic/hybrid queries additionally load the vector cache.
+- Every query is bounded by `--timeout DURATION` (Go duration or seconds via
+  `PUKU_QUERY_TIMEOUT`, default 2 minutes) and returns an error instead of
+  waiting indefinitely on an index load.
 
 File discovery uses `git ls-files -co --exclude-standard` when git succeeds;
 the fallback deterministic filesystem walk skips only its built-in
@@ -129,6 +136,7 @@ puku query semantic  <query> [--path-prefix DIR] [--limit N] [--include-uncurate
 puku query hybrid    <query> [--path-prefix DIR] [--limit N] [--candidate-limit N] [--include-uncurated] [--no-rerank]
 ```
 
+
 Top-level aliases `puku affected`, `puku callers`, `puku callees`,
 `puku references`, `puku symbol`, `puku explain`, `puku path`, `puku lexical`,
 `puku exact`, `puku structure`, `puku related`, `puku semantic`, `puku hybrid`,
@@ -139,6 +147,7 @@ Query flags:
 
 - `--json` — emit structured JSON
 - `--home DIR` — cache home
+- `--timeout DURATION` — maximum query time (default 2m or `PUKU_QUERY_TIMEOUT`)
 - `--root PATH` / `--worktree PATH` — target worktree
 - `--relation R` — relation filter, repeatable
 - `--depth N` — traversal depth
@@ -481,18 +490,20 @@ described above instead of guessing; retry with one candidate's `id`.
   `name`, `version`, `mode: "mcp-http"`, `endpoint: "/mcp"`, and
   `transport: "http"`. It returns `503` with `ready: false` when the index is
   missing (`exists: false`) or stale (`stale: true`).
-- HTTP startup (`server.NewHandler`) checks the index first: a missing index is
-  built, a stale index is refreshed once under the worktree lock (concurrent
-  startups therefore do not rebuild), and an unreadable or unsupported index
-  fails startup with a rebuild instruction. The readiness snapshot's commit and
-  staleness fields are captured at startup; each readiness request only re-stats
-  the file and flips `exists: false`/`stale: true` if it disappeared. Stdio MCP
-  and daemon startup do not auto-build or refresh indexes. Live freshness is
-  always available through `code_graph_status` or `puku index status`.
+- HTTP startup (`server.NewHandler`) checks the index first from metadata only:
+  a missing index is built, a stale-commit index is refreshed once under the
+  worktree lock (concurrent startups therefore do not rebuild), and an
+  unreadable or unsupported-schema index fails startup with a rebuild
+  instruction. The readiness snapshot's commit and staleness fields are captured
+  at startup; each readiness request only re-stats the file and flips
+  `exists: false`/`stale: true` if it disappeared. Stdio MCP and daemon startup
+  do not auto-build or refresh indexes. Live freshness is always available
+  through `code_graph_status` or `puku index status`.
 - Staleness follows the index status rule: the build commit differs from the
   current commit when both are non-empty (non-git or no-HEAD repositories are
-  never stale by commit); an unsupported index schema is a load/startup error
-  requiring rebuild, not `stale: true`. Uncommitted edits are reported by
+  never stale by commit), or the stored schema version differs from the current
+  schema. `status` reports such an index as `stale: true`; query loading refuses
+  an unsupported schema with rebuild guidance. Uncommitted edits are reported by
   `dirty` but do not force a refresh.
 
 ## Configuration files
@@ -516,18 +527,25 @@ controlled by `PUKU_SOCKET`, `PUKU_HOME`, and the XDG runtime/cache variables.
 - Daemon/MCP logs: `<cache-home>/logs/daemon-<timestamp>-<pid>/` and
   `<cache-home>/logs/mcp-<timestamp>-<pid>/`; HTTP MCP and direct CLI provider
   logs live under `<cache-home>/providers/`.
-- Index data is gzip-compressed JSON with a schema version (currently 3) and
-  deterministic node/edge ordering. It stores the root, build timestamps and
-  commit, dirty flag, module path, curation config, per-file hashes/extraction,
-  the code graph, document and code chunks, headings, document-link edges,
-  embedding model metadata, and extraction warnings; chunk vectors are stored in
-  a compact binary `vectors.bin` cache alongside the index and reused by content
-  hash.
+- Index archive `index.puku.zip` holds separate `meta.json`, `graph.json` and
+  `files.json` entries with schema version 4 and deterministic node/edge
+  ordering. Metadata stores the root, timestamps, commit, dirty flag, module
+  path, curation config, counts, embedding metadata, and warnings; the graph
+  component holds nodes/edges; the files component holds per-file hashes and
+  extraction with document/code chunks stored once. Chunk vectors remain in the
+  compact binary `vectors.bin` cache alongside the index and are reused by
+  content hash.
 - Writes are atomic (temporary file, sync, rename). Build and refresh serialize
   on `<indexdir>/lock`; rebuild removes the index directory including that lock
   inode, so a concurrent rebuild can race a build or refresh. Reads and `status`
   are not locked.
-- The daemon reloads a cached index when the index file changes.
+- The daemon caches graph and search engines per worktree and reloads them when
+  the index archive changes. Concurrent requests for the same root share one
+  load; requests for different roots do not block each other. Per-request
+  timeouts (`PUKU_QUERY_TIMEOUT` or `--timeout`) bound index loads and queries,
+  and canceled requests abort component decoding. `code_graph_status` reads only
+  metadata. Old schema-3 `index.json.gz` files are ignored; run
+  `puku index rebuild` to create the new archive.
 - Puku never modifies indexed repositories and never reads repository
   credentials.
 

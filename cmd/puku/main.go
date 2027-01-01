@@ -252,6 +252,7 @@ func runQuery(args []string) error {
 	candidateLimit := fs.Int("candidate-limit", 0, "candidates per retriever before fusion")
 	includeUncurated := fs.Bool("include-uncurated", false, "include paths outside the curated selection")
 	noRerank := fs.Bool("no-rerank", false, "skip reranking")
+	timeout := fs.Duration("timeout", api.QueryTimeoutFromEnv(), "maximum query duration")
 	var rels stringList
 	fs.Var(&rels, "relation", "relation filter (repeatable)")
 	pos, err := parseInterspersed(fs, args[1:])
@@ -269,7 +270,17 @@ func runQuery(args []string) error {
 	if len(pos) == 0 {
 		return fmt.Errorf("query %s requires an argument", sub)
 	}
-	idx, err := index.LoadIndex(*home, root)
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	var idx *index.Index
+	switch sub {
+	case "lexical", "exact":
+		idx, err = index.LoadSearchIndexContext(ctx, *home, root, false)
+	case "semantic", "hybrid":
+		idx, err = index.LoadSearchIndexContext(ctx, *home, root, true)
+	default:
+		idx, err = index.LoadGraphIndexContext(ctx, *home, root)
+	}
 	if err != nil {
 		return err
 	}
@@ -397,7 +408,7 @@ func runQuery(args []string) error {
 		}
 		printNeighbor("Related docs for", res)
 	case "semantic":
-		res, err := eng.SemanticSearch(context.Background(), pos[0], index.SemanticOptions{
+		res, err := eng.SemanticSearch(ctx, pos[0], index.SemanticOptions{
 			PathPrefix: *pathPrefix, Limit: *limit, IncludeUncurated: *includeUncurated,
 		})
 		if err != nil {
@@ -408,7 +419,7 @@ func runQuery(args []string) error {
 		}
 		printSemantic(res)
 	case "hybrid":
-		res, err := eng.HybridSearch(context.Background(), pos[0], index.HybridOptions{
+		res, err := eng.HybridSearch(ctx, pos[0], index.HybridOptions{
 			PathPrefix: *pathPrefix, Limit: *limit, CandidateLimit: *candidateLimit,
 			IncludeUncurated: *includeUncurated, NoRerank: *noRerank,
 		})
@@ -905,6 +916,7 @@ func runMCP(args []string) error {
 	home := fs.String("home", "", "cache home")
 	noStart := fs.Bool("no-autostart", false, "do not auto-start daemon")
 	listen := fs.String("listen", "", "serve HTTP MCP on this address instead of stdio")
+	timeout := fs.Duration("timeout", api.QueryTimeoutFromEnv(), "maximum query duration")
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -946,7 +958,7 @@ func runMCP(args []string) error {
 	defer stop()
 	if *listen != "" {
 		logger.Printf("mcp http listening address=%s", *listen)
-		err := server.Serve(ctx, *listen, server.Options{Worktree: resolved, Home: h, Version: version, Logger: logger})
+		err := server.Serve(ctx, *listen, server.Options{Worktree: resolved, Home: h, Version: version, Logger: logger, Timeout: *timeout})
 		if err != nil {
 			logger.Printf("mcp http exited with error: %v", err)
 		} else {

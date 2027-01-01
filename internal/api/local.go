@@ -9,6 +9,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"time"
 )
 
 // LocalQuerier executes puku queries in-process against the shared index store.
@@ -19,6 +20,16 @@ type LocalQuerier struct {
 // NewLocalQuerier creates an in-process query service for home.
 func NewLocalQuerier(home string) *LocalQuerier {
 	return &LocalQuerier{server: NewServer(home)}
+}
+
+// NewLocalQuerierWithTimeout creates an in-process query service with an
+// explicit per-request timeout (zero keeps the environment/default value).
+func NewLocalQuerierWithTimeout(home string, timeout time.Duration) *LocalQuerier {
+	server := NewServer(home)
+	if timeout > 0 {
+		server.SetQueryTimeout(timeout)
+	}
+	return &LocalQuerier{server: server}
 }
 
 // Do executes one query request.

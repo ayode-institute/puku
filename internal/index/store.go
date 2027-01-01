@@ -7,10 +7,11 @@
 package index
 
 import (
-	"compress/gzip"
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -312,6 +313,7 @@ func refreshLocked(home, root string) (UpdateStats, error) {
 		return UpdateStats{}, err
 	}
 	idx.EmbeddingModel, idx.EmbeddingDim = model, dim
+	idx.VectorCount = countVectors(idx.Chunks, vectors)
 	if err := SaveVectors(home, root, model, dim, vectors); err != nil {
 		return UpdateStats{}, err
 	}
@@ -354,18 +356,17 @@ func EnsureFresh(opts Options) (StatusInfo, bool, error) {
 	dir := IndexDir(home, root)
 	refreshed := false
 	err = withLock(dir, func() error {
-		idx, err := LoadIndex(home, root)
+		meta, _, err := readMetaRaw(context.Background(), home, root)
 		if err != nil {
 			return err
 		}
 		head, _ := gitInfo(root)
-		if !staleIdx(idx, head) {
-			return nil
+		if meta.SchemaVersion != SchemaVersion || (head != "" && meta.BuiltAtCommit != "" && head != meta.BuiltAtCommit) {
+			if _, err := refreshLocked(home, root); err != nil {
+				return err
+			}
+			refreshed = true
 		}
-		if _, err := refreshLocked(home, root); err != nil {
-			return err
-		}
-		refreshed = true
 		return nil
 	})
 	if err != nil {
@@ -437,6 +438,7 @@ func buildLocked(home, root string) (UpdateStats, error) {
 		return UpdateStats{}, err
 	}
 	idx.EmbeddingModel, idx.EmbeddingDim = model, dim
+	idx.VectorCount = countVectors(idx.Chunks, vectors)
 	if err := SaveVectors(home, root, model, dim, vectors); err != nil {
 		return UpdateStats{}, err
 	}
@@ -452,12 +454,22 @@ func buildLocked(home, root string) (UpdateStats, error) {
 	}, nil
 }
 
-// SaveIndex writes an index atomically.
+// SaveIndex writes the versioned component archive atomically. Metadata, graph
+// topology and searchable file/chunk data live in separate entries so callers
+// can decode only what their query needs; chunks are stored once inside each
+// file entry, never duplicated at the top level.
 func SaveIndex(home, root string, idx *Index) error {
 	dir := IndexDir(home, root)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	if idx.Chunks == nil {
+		idx.Chunks = collectChunks(idx.Files)
+	}
+	if idx.VectorCount == 0 && idx.Vectors != nil {
+		idx.VectorCount = len(idx.Vectors)
+	}
+	meta := metaFromIndex(idx)
 	tmp, err := os.CreateTemp(dir, "index-*.tmp")
 	if err != nil {
 		return err
@@ -469,14 +481,23 @@ func SaveIndex(home, root string, idx *Index) error {
 			os.Remove(tmpName)
 		}
 	}()
-	gz := gzip.NewWriter(tmp)
-	enc := json.NewEncoder(gz)
-	if err := enc.Encode(idx); err != nil {
-		gz.Close()
+	zw := zip.NewWriter(tmp)
+	if err := writeZipEntry(zw, "meta.json", meta); err != nil {
+		zw.Close()
 		tmp.Close()
 		return err
 	}
-	if err := gz.Close(); err != nil {
+	if err := writeZipEntry(zw, "graph.json", idx.Graph); err != nil {
+		zw.Close()
+		tmp.Close()
+		return err
+	}
+	if err := writeZipEntry(zw, "files.json", idx.Files); err != nil {
+		zw.Close()
+		tmp.Close()
+		return err
+	}
+	if err := zw.Close(); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -494,8 +515,50 @@ func SaveIndex(home, root string, idx *Index) error {
 	return nil
 }
 
-// LoadIndex reads the index for root.
+// ReadMeta reads only the metadata component of the index archive.
+func ReadMeta(home, root string) (*IndexMeta, error) {
+	return ReadMetaContext(context.Background(), home, root)
+}
+
+// ReadMetaContext reads only the metadata component, cancelling on ctx.
+func ReadMetaContext(ctx context.Context, home, root string) (*IndexMeta, error) {
+	meta, resolved, err := readMetaRaw(ctx, home, root)
+	if err != nil {
+		return nil, err
+	}
+	if meta.SchemaVersion != SchemaVersion {
+		return meta, fmt.Errorf("index schema version %d is not supported for %s (want %d); run puku index rebuild", meta.SchemaVersion, resolved, SchemaVersion)
+	}
+	return meta, nil
+}
+
+func readMetaRaw(ctx context.Context, home, root string) (*IndexMeta, string, error) {
+	if home == "" {
+		home = Home()
+	}
+	resolved, err := ResolveRoot(root)
+	if err != nil {
+		return nil, "", err
+	}
+	var meta IndexMeta
+	if err := decodeZipEntry(ctx, IndexPath(home, resolved), "meta.json", &meta); err != nil {
+		if os.IsNotExist(err) {
+			return nil, resolved, fmt.Errorf("%w for %s (run puku index build)", ErrNoIndex, resolved)
+		}
+		return nil, resolved, err
+	}
+	return &meta, resolved, nil
+}
+
+// LoadIndex reads the full index for root (metadata, graph, files/chunks and
+// vectors). Query paths should prefer LoadGraphIndex or LoadSearchIndex so they
+// do not decode components they do not use.
 func LoadIndex(home, root string) (*Index, error) {
+	return LoadIndexContext(context.Background(), home, root)
+}
+
+// LoadIndexContext reads the full index, cancelling on ctx.
+func LoadIndexContext(ctx context.Context, home, root string) (*Index, error) {
 	if home == "" {
 		home = Home()
 	}
@@ -503,46 +566,183 @@ func LoadIndex(home, root string) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	idx, err := loadIndexFile(IndexPath(home, resolved))
+	meta, err := ReadMetaContext(ctx, home, resolved)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("%w for %s (run puku index build)", ErrNoIndex, resolved)
-		}
 		return nil, err
 	}
-	model, dim, vectors, verr := loadVectors(VectorsPath(home, resolved))
-	if verr == nil && model == idx.EmbeddingModel && dim == idx.EmbeddingDim {
+	idx := indexFromMeta(meta)
+	if err := decodeZipEntry(ctx, IndexPath(home, resolved), "graph.json", &idx.Graph); err != nil {
+		return nil, fmt.Errorf("read index graph: %w", err)
+	}
+	if err := decodeZipEntry(ctx, IndexPath(home, resolved), "files.json", &idx.Files); err != nil {
+		return nil, fmt.Errorf("read index files: %w", err)
+	}
+	if idx.Files == nil {
+		idx.Files = map[string]FileEntry{}
+	}
+	idx.Chunks = collectChunks(idx.Files)
+	if model, dim, vectors, verr := loadVectorsContext(ctx, VectorsPath(home, resolved)); verr == nil && model == idx.EmbeddingModel && dim == idx.EmbeddingDim {
 		idx.Vectors = vectors
 	}
 	return idx, nil
 }
 
-func loadIndexFile(path string) (*Index, error) {
-	f, err := os.Open(path)
+// LoadGraphIndex loads only metadata and graph topology. Files/chunks and the
+// vector cache are not decoded, so code-graph queries stay bounded on large
+// indexes.
+func LoadGraphIndex(home, root string) (*Index, error) {
+	return LoadGraphIndexContext(context.Background(), home, root)
+}
+
+// LoadGraphIndexContext loads metadata and graph topology with cancellation.
+func LoadGraphIndexContext(ctx context.Context, home, root string) (*Index, error) {
+	if home == "" {
+		home = Home()
+	}
+	resolved, err := ResolveRoot(root)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	meta, err := ReadMetaContext(ctx, home, resolved)
 	if err != nil {
 		return nil, err
 	}
-	defer gz.Close()
-	var idx Index
-	if err := json.NewDecoder(gz).Decode(&idx); err != nil {
+	idx := indexFromMeta(meta)
+	if err := decodeZipEntry(ctx, IndexPath(home, resolved), "graph.json", &idx.Graph); err != nil {
+		return nil, fmt.Errorf("read index graph: %w", err)
+	}
+	idx.Files = map[string]FileEntry{}
+	return idx, nil
+}
+
+// LoadSearchIndex loads metadata and file/chunk data; vectors are decoded only
+// when withVectors is true. Graph topology is not decoded for lexical, exact and
+// semantic queries.
+func LoadSearchIndex(home, root string, withVectors bool) (*Index, error) {
+	return LoadSearchIndexContext(context.Background(), home, root, withVectors)
+}
+
+// LoadSearchIndexContext loads search data with cancellation.
+func LoadSearchIndexContext(ctx context.Context, home, root string, withVectors bool) (*Index, error) {
+	if home == "" {
+		home = Home()
+	}
+	resolved, err := ResolveRoot(root)
+	if err != nil {
 		return nil, err
 	}
-	if idx.SchemaVersion != SchemaVersion {
-		return nil, fmt.Errorf("index schema version %d is not supported (want %d); run rebuild", idx.SchemaVersion, SchemaVersion)
+	meta, err := ReadMetaContext(ctx, home, resolved)
+	if err != nil {
+		return nil, err
+	}
+	idx := indexFromMeta(meta)
+	if err := decodeZipEntry(ctx, IndexPath(home, resolved), "files.json", &idx.Files); err != nil {
+		return nil, fmt.Errorf("read index files: %w", err)
 	}
 	if idx.Files == nil {
 		idx.Files = map[string]FileEntry{}
 	}
-	return &idx, nil
+	idx.Chunks = collectChunks(idx.Files)
+	if withVectors {
+		if model, dim, vectors, verr := loadVectorsContext(ctx, VectorsPath(home, resolved)); verr == nil && model == idx.EmbeddingModel && dim == idx.EmbeddingDim {
+			idx.Vectors = vectors
+		}
+	}
+	return idx, nil
 }
 
-// Status reports index presence and metadata.
+func metaFromIndex(idx *Index) IndexMeta {
+	chunks := idx.Chunks
+	if chunks == nil {
+		chunks = collectChunks(idx.Files)
+	}
+	vectors := idx.VectorCount
+	if vectors == 0 {
+		vectors = len(idx.Vectors)
+	}
+	return IndexMeta{
+		SchemaVersion: idx.SchemaVersion, Root: idx.Root, BuiltAt: idx.BuiltAt,
+		BuiltAtCommit: idx.BuiltAtCommit, Dirty: idx.Dirty, ModulePath: idx.ModulePath,
+		Config: idx.Config, EmbeddingModel: idx.EmbeddingModel, EmbeddingDim: idx.EmbeddingDim,
+		Warnings: idx.Warnings, Files: len(idx.Files), Nodes: len(idx.Graph.Nodes),
+		Edges: len(idx.Graph.Edges), Docs: countDocs(idx.Files), Chunks: len(chunks), Vectors: vectors,
+	}
+}
+
+func indexFromMeta(meta *IndexMeta) *Index {
+	return &Index{
+		SchemaVersion: meta.SchemaVersion, Root: meta.Root, BuiltAt: meta.BuiltAt,
+		BuiltAtCommit: meta.BuiltAtCommit, Dirty: meta.Dirty, ModulePath: meta.ModulePath,
+		Config: meta.Config, EmbeddingModel: meta.EmbeddingModel, EmbeddingDim: meta.EmbeddingDim,
+		VectorCount: meta.Vectors, Warnings: append([]string(nil), meta.Warnings...),
+	}
+}
+
+func writeZipEntry(zw *zip.Writer, name string, value any) error {
+	writer, err := zw.Create(name)
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(writer)
+	return encoder.Encode(value)
+}
+
+func decodeZipEntry(ctx context.Context, path, name string, target any) error {
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	var entry *zip.File
+	for _, file := range archive.File {
+		if file.Name == name {
+			entry = file
+			break
+		}
+	}
+	if entry == nil {
+		return fmt.Errorf("index archive %s has no %s component; run puku index rebuild", path, name)
+	}
+	reader, err := entry.Open()
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	decoder := json.NewDecoder(contextReader{ctx: ctx, reader: reader})
+	if err := decoder.Decode(target); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	select {
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	default:
+	}
+	return r.reader.Read(p)
+}
+
+// Status reports index presence and metadata from the small metadata
+// component; it never decodes the graph, chunks or vector cache.
 func Status(opts Options) (StatusInfo, error) {
+	return StatusContext(context.Background(), opts)
+}
+
+// StatusContext reports index presence and metadata with cancellation.
+func StatusContext(ctx context.Context, opts Options) (StatusInfo, error) {
 	home := opts.Home
 	if home == "" {
 		home = Home()
@@ -551,32 +751,33 @@ func Status(opts Options) (StatusInfo, error) {
 	if err != nil {
 		return StatusInfo{}, err
 	}
-	st := StatusInfo{Root: root, IndexPath: IndexPath(home, root)}
+	path := IndexPath(home, root)
+	st := StatusInfo{Root: root, IndexPath: path}
+	if info, statErr := os.Stat(path); statErr == nil {
+		st.IndexBytes = info.Size()
+	}
 	head, dirty := gitInfo(root)
 	st.CurrentCommit = head
 	st.Dirty = dirty
-	idx, err := loadIndexFile(st.IndexPath)
-	if err != nil {
+	var meta IndexMeta
+	if err := decodeZipEntry(ctx, path, "meta.json", &meta); err != nil {
 		if os.IsNotExist(err) {
 			return st, nil
 		}
 		return st, err
 	}
-	if model, dim, vectors, verr := loadVectors(VectorsPath(home, root)); verr == nil && model == idx.EmbeddingModel && dim == idx.EmbeddingDim {
-		idx.Vectors = vectors
-	}
 	st.Exists = true
-	st.SchemaVersion = idx.SchemaVersion
-	st.BuiltAt = idx.BuiltAt.Format(time.RFC3339)
-	st.BuiltAtCommit = idx.BuiltAtCommit
-	st.Files = len(idx.Files)
-	st.Nodes = len(idx.Graph.Nodes)
-	st.Edges = len(idx.Graph.Edges)
-	st.Docs = countDocs(idx.Files)
-	st.Chunks = len(idx.Chunks)
-	st.Vectors = countVectors(idx.Chunks, idx.Vectors)
-	st.EmbeddingModel = idx.EmbeddingModel
-	st.Warnings = len(idx.Warnings)
-	st.Stale = staleIdx(idx, head)
+	st.SchemaVersion = meta.SchemaVersion
+	st.BuiltAt = meta.BuiltAt.Format(time.RFC3339)
+	st.BuiltAtCommit = meta.BuiltAtCommit
+	st.Files = meta.Files
+	st.Nodes = meta.Nodes
+	st.Edges = meta.Edges
+	st.Docs = meta.Docs
+	st.Chunks = meta.Chunks
+	st.Vectors = meta.Vectors
+	st.EmbeddingModel = meta.EmbeddingModel
+	st.Warnings = len(meta.Warnings)
+	st.Stale = meta.SchemaVersion != SchemaVersion || (head != "" && meta.BuiltAtCommit != "" && head != meta.BuiltAtCommit)
 	return st, nil
 }
