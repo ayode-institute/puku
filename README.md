@@ -523,7 +523,7 @@ controlled by `PUKU_SOCKET`, `PUKU_HOME`, and the XDG runtime/cache variables.
   `~/.cache/puku`.
 - One index directory per canonical worktree, keyed by the first 16 hex
   characters of the SHA-256 of its root:
-  `<cache-home>/indexes/<key>/{index.json.gz,vectors.bin,lock}`.
+  `<cache-home>/indexes/<key>/{index.puku.zip,vectors.bin,lock}`.
 - Daemon/MCP logs: `<cache-home>/logs/daemon-<timestamp>-<pid>/` and
   `<cache-home>/logs/mcp-<timestamp>-<pid>/`; HTTP MCP and direct CLI provider
   logs live under `<cache-home>/providers/`.
