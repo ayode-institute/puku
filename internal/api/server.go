@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,11 +24,22 @@ import (
 	"github.com/ayode-institute/puku/internal/provider"
 )
 
-type cachedEngine struct {
-	engine  *index.Engine
-	modTime time.Time
-	size    int64
+type cachedRoot struct {
+	mu           sync.Mutex
+	modTime      time.Time
+	size         int64
+	graph        *index.Engine
+	search       *index.Engine
+	searchVector *index.Engine
 }
+
+type engineKind int
+
+const (
+	engineGraph engineKind = iota
+	engineSearch
+	engineSearchVectors
+)
 
 type cachedProviderManager struct {
 	manager *provider.Manager
@@ -38,11 +50,12 @@ type cachedProviderManager struct {
 
 // Server is the daemon HTTP-over-Unix-socket query server.
 type Server struct {
-	home   string
-	logDir string
-	logger *log.Logger
-	mu     sync.Mutex
-	cache  map[string]*cachedEngine
+	home    string
+	logDir  string
+	logger  *log.Logger
+	timeout time.Duration
+	mu      sync.Mutex
+	cache   map[string]*cachedRoot
 
 	provMu    sync.Mutex
 	providers map[string]*cachedProviderManager
@@ -59,10 +72,38 @@ func NewServerWithLogDir(home, logDir string) *Server {
 		home = index.Home()
 	}
 	return &Server{
-		home: home, logDir: logDir,
-		cache:     map[string]*cachedEngine{},
+		home: home, logDir: logDir, timeout: QueryTimeoutFromEnv(),
+		cache:     map[string]*cachedRoot{},
 		providers: map[string]*cachedProviderManager{},
 	}
+}
+
+// DefaultQueryTimeout bounds a local index load/query unless overridden by
+// PUKU_QUERY_TIMEOUT (a Go duration or a number of seconds).
+const DefaultQueryTimeout = 2 * time.Minute
+
+func QueryTimeoutFromEnv() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("PUKU_QUERY_TIMEOUT"))
+	if raw == "" {
+		return DefaultQueryTimeout
+	}
+	if duration, err := time.ParseDuration(raw); err == nil && duration > 0 {
+		return duration
+	}
+	if seconds, err := time.ParseDuration(raw + "s"); err == nil && seconds > 0 {
+		return seconds
+	}
+	return DefaultQueryTimeout
+}
+
+// SetQueryTimeout overrides this server's per-request timeout.
+func (s *Server) SetQueryTimeout(duration time.Duration) { s.timeout = duration }
+
+func (s *Server) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if s.timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, s.timeout)
 }
 
 // SetLogger sets the daemon logger.
@@ -116,7 +157,18 @@ func (s *Server) closeProviders() {
 	}
 }
 
-func (s *Server) engineFor(root string) (*index.Engine, error) {
+func (s *Server) rootCache(resolved string) *cachedRoot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.cache[resolved]
+	if c == nil {
+		c = &cachedRoot{}
+		s.cache[resolved] = c
+	}
+	return c
+}
+
+func (s *Server) engineFor(ctx context.Context, root string, kind engineKind) (*index.Engine, error) {
 	resolved, err := index.ResolveRoot(root)
 	if err != nil {
 		return nil, err
@@ -129,18 +181,47 @@ func (s *Server) engineFor(root string) (*index.Engine, error) {
 		}
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if c, ok := s.cache[resolved]; ok && c.modTime.Equal(info.ModTime()) && c.size == info.Size() {
-		return c.engine, nil
+	c := s.rootCache(resolved)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.modTime.Equal(info.ModTime()) || c.size != info.Size() {
+		c.graph, c.search, c.searchVector = nil, nil, nil
+		c.modTime, c.size = info.ModTime(), info.Size()
 	}
-	idx, err := index.LoadIndex(s.home, resolved)
-	if err != nil {
-		return nil, err
+	switch kind {
+	case engineGraph:
+		if c.graph == nil {
+			idx, err := index.LoadGraphIndexContext(ctx, s.home, resolved)
+			if err != nil {
+				return nil, err
+			}
+			c.graph = index.NewEngine(idx)
+		}
+		return c.graph, nil
+	case engineSearch:
+		if c.searchVector != nil {
+			return c.searchVector, nil
+		}
+		if c.search == nil {
+			idx, err := index.LoadSearchIndexContext(ctx, s.home, resolved, false)
+			if err != nil {
+				return nil, err
+			}
+			c.search = index.NewEngine(idx)
+		}
+		return c.search, nil
+	case engineSearchVectors:
+		if c.searchVector == nil {
+			idx, err := index.LoadSearchIndexContext(ctx, s.home, resolved, true)
+			if err != nil {
+				return nil, err
+			}
+			c.searchVector = index.NewEngine(idx)
+		}
+		return c.searchVector, nil
+	default:
+		return nil, fmt.Errorf("unknown engine kind %d", kind)
 	}
-	eng := index.NewEngine(idx)
-	s.cache[resolved] = &cachedEngine{engine: eng, modTime: info.ModTime(), size: info.Size()}
-	return eng, nil
 }
 
 func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
@@ -153,7 +234,9 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, Response{Error: err.Error(), Kind: "error"})
 		return
 	}
-	result, err := s.execute(r.Context(), req)
+	ctx, cancel := s.withTimeout(r.Context())
+	defer cancel()
+	result, err := s.execute(ctx, req)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, index.ErrAmbiguous) || errors.Is(err, index.ErrNotFound) || errors.Is(err, index.ErrNoIndex) {
@@ -178,6 +261,9 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) execute(ctx context.Context, req Request) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if req.Op == "status" {
 		return index.Status(index.Options{Home: s.home, Root: req.Root})
 	}
@@ -205,7 +291,18 @@ func (s *Server) execute(ctx context.Context, req Request) (any, error) {
 		}
 		return mgr.Call(ctx, req.ProviderTool, req.Arguments)
 	}
-	eng, err := s.engineFor(req.Root)
+	var kind engineKind
+	switch req.Op {
+	case "affected", "callers", "callees", "references", "symbol", "explain", "path", "structure", "related":
+		kind = engineGraph
+	case "lexical", "exact":
+		kind = engineSearch
+	case "semantic", "hybrid":
+		kind = engineSearchVectors
+	default:
+		return nil, fmt.Errorf("unknown op %q", req.Op)
+	}
+	eng, err := s.engineFor(ctx, req.Root, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -267,6 +364,8 @@ func (s *Server) execute(ctx context.Context, req Request) (any, error) {
 
 // Execute runs one query request in-process and returns its JSON result.
 func (s *Server) Execute(ctx context.Context, req Request) (json.RawMessage, error) {
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
 	result, err := s.execute(ctx, req)
 	if err != nil {
 		return nil, err

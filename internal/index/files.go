@@ -276,5 +276,5 @@ func IndexDir(home, root string) string {
 
 // IndexPath returns the index file path for one worktree.
 func IndexPath(home, root string) string {
-	return filepath.Join(IndexDir(home, root), "index.json.gz")
+	return filepath.Join(IndexDir(home, root), "index.puku.zip")
 }

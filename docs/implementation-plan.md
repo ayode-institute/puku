@@ -38,8 +38,9 @@ MCP queries.
 - Each worktree gets an index directory keyed by a hash of its canonical root.
   Metadata records the canonical root, schema version, build time, git HEAD,
   dirty state, file hashes, and warnings.
-- Index data is a gzip-compressed JSON document with a schema version and
-  deterministic node/edge ordering.
+- Index data is a versioned archive with separate metadata, graph, and
+  file/chunk components plus a binary vector cache, giving deterministic
+  ordering and lazy component loading.
 - Writes are atomic: write a temporary file, sync, then rename. A lock file
   serializes concurrent build/refresh/rebuild operations for the same worktree.
 - Commands:
@@ -247,7 +248,13 @@ Implemented in the current tree:
   lexical + semantic candidates, reranking of top candidates, and lexical,
   semantic, and rerank scores with snippets and provenance.
 - CLI and MCP tools: `semantic`, `hybrid`, `search_semantic`, `search_hybrid`.
-- Index schema version 3; older indexes require `puku index refresh` or rebuild.
+- Index schema version 4; older indexes require `puku index refresh` or rebuild.
+- Lazy component storage and query loading (metadata for status, graph for
+  code-graph queries, files/chunks for lexical/exact, vectors only for
+  semantic/hybrid); chunks are stored once inside file entries.
+- Per-root single-flight engine cache in the daemon/MCP server, context-aware
+  component decoding, and configurable query timeouts (`PUKU_QUERY_TIMEOUT` or
+  `--timeout`).
 
 Remaining:
 

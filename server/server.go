@@ -28,6 +28,7 @@ type Options struct {
 	Home     string
 	Version  string
 	Logger   *log.Logger
+	Timeout  time.Duration
 }
 
 // NewHandler creates the HTTP MCP handler for one worktree.
@@ -88,7 +89,7 @@ func NewHandler(ctx context.Context, opts Options) (http.Handler, func(), error)
 		}
 		return out
 	}
-	querier := api.NewLocalQuerier(home)
+	querier := api.NewLocalQuerierWithTimeout(home, opts.Timeout)
 	srv := mcp.NewServer(querier, resolved, opts.Version)
 	if opts.Logger != nil {
 		srv.SetLogger(opts.Logger)

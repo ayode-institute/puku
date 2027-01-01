@@ -81,6 +81,7 @@ func matchPath(path, prefix string) bool {
 
 // SearchLexical runs BM25 search over document chunks.
 func (e *Engine) SearchLexical(query string, opts LexicalOptions) LexicalResult {
+	e.ensureSearchIndex()
 	res := LexicalResult{Query: query}
 	seen := map[string]bool{}
 	var terms []string
@@ -187,6 +188,7 @@ func exactLimit(opts ExactOptions) int {
 
 // SearchExact finds literal substring occurrences across document chunks.
 func (e *Engine) SearchExact(query string, opts ExactOptions) ExactResult {
+	e.ensureSearchIndex()
 	limit := exactLimit(opts)
 	res := ExactResult{
 		Query: query, CaseSensitive: opts.CaseSensitive,

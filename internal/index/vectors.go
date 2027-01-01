@@ -148,12 +148,16 @@ func SaveVectors(home, root, model string, dim int, vectors map[string][]float32
 }
 
 func loadVectors(path string) (model string, dim int, vectors map[string][]float32, err error) {
+	return loadVectorsContext(context.Background(), path)
+}
+
+func loadVectorsContext(ctx context.Context, path string) (model string, dim int, vectors map[string][]float32, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, nil, err
 	}
 	defer f.Close()
-	r := bufio.NewReader(f)
+	r := bufio.NewReader(contextReader{ctx: ctx, reader: f})
 	magic := make([]byte, len(vectorMagic))
 	if _, err := io.ReadFull(r, magic); err != nil {
 		return "", 0, nil, err
@@ -186,6 +190,9 @@ func loadVectors(path string) (model string, dim int, vectors map[string][]float
 	}
 	vectors = make(map[string][]float32, count32)
 	for i := uint32(0); i < count32; i++ {
+		if ctx.Err() != nil {
+			return "", 0, nil, ctx.Err()
+		}
 		hb := make([]byte, 32)
 		if _, err := io.ReadFull(r, hb); err != nil {
 			return "", 0, nil, err

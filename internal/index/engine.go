@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/ayode-institute/puku/internal/embed"
 	"github.com/ayode-institute/puku/internal/graph"
@@ -46,6 +47,7 @@ type Engine struct {
 	avgDocLen    float64
 	embedder     embed.Embedder
 	reranker     embed.Reranker
+	searchOnce   sync.Once
 }
 
 type chunkPosting struct {
@@ -66,6 +68,7 @@ func NewEngine(idx *Index) *Engine {
 		chunkByID: map[string]int{},
 		embedder:  embed.FromEnv(),
 		reranker:  embed.RerankerFromEnv(),
+		chunks:    idx.Chunks,
 	}
 	for _, n := range idx.Graph.Nodes {
 		e.nodes[n.ID] = n
@@ -81,8 +84,19 @@ func NewEngine(idx *Index) *Engine {
 		e.out[ed.Source] = append(e.out[ed.Source], adjEdge{edge: ed, other: ed.Target})
 		e.in[ed.Target] = append(e.in[ed.Target], adjEdge{edge: ed, other: ed.Source})
 	}
-	e.buildSearchIndex()
 	return e
+}
+
+// ensureSearchIndex builds lexical/doc search structures on first search use, so
+// graph-only queries never allocate lowercased chunk text or postings.
+func (e *Engine) ensureSearchIndex() {
+	e.searchOnce.Do(func() {
+		if e.idx.Chunks == nil {
+			e.idx.Chunks = collectChunks(e.idx.Files)
+		}
+		e.chunks = e.idx.Chunks
+		e.buildSearchIndex()
+	})
 }
 
 // Index returns the underlying index metadata.

@@ -14,7 +14,7 @@ import (
 	"github.com/ayode-institute/puku/internal/graph"
 )
 
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 var (
 	ErrIndexExists = errors.New("index already exists")
@@ -133,11 +133,34 @@ type Index struct {
 	Config         Config               `json:"config,omitempty"`
 	Files          map[string]FileEntry `json:"files"`
 	Graph          graph.Graph          `json:"graph"`
-	Chunks         []DocChunk           `json:"chunks,omitempty"`
+	Chunks         []DocChunk           `json:"-"`
 	EmbeddingModel string               `json:"embedding_model,omitempty"`
 	EmbeddingDim   int                  `json:"embedding_dim,omitempty"`
+	VectorCount    int                  `json:"-"`
 	Vectors        map[string][]float32 `json:"-"`
 	Warnings       []string             `json:"warnings,omitempty"`
+}
+
+// IndexMeta is the small metadata component persisted beside the graph and
+// search payloads. Status and readiness read only this component so they never
+// decode the large index bodies.
+type IndexMeta struct {
+	SchemaVersion  int       `json:"schema_version"`
+	Root           string    `json:"root"`
+	BuiltAt        time.Time `json:"built_at"`
+	BuiltAtCommit  string    `json:"built_at_commit,omitempty"`
+	Dirty          bool      `json:"dirty,omitempty"`
+	ModulePath     string    `json:"module_path,omitempty"`
+	Config         Config    `json:"config,omitempty"`
+	EmbeddingModel string    `json:"embedding_model,omitempty"`
+	EmbeddingDim   int       `json:"embedding_dim,omitempty"`
+	Warnings       []string  `json:"warnings,omitempty"`
+	Files          int       `json:"files"`
+	Nodes          int       `json:"nodes"`
+	Edges          int       `json:"edges"`
+	Docs           int       `json:"docs"`
+	Chunks         int       `json:"chunks"`
+	Vectors        int       `json:"vectors"`
 }
 
 // UpdateStats reports what a build or refresh changed.
@@ -163,6 +186,7 @@ type UpdateStats struct {
 type StatusInfo struct {
 	Root           string `json:"root"`
 	IndexPath      string `json:"index_path"`
+	IndexBytes     int64  `json:"index_bytes,omitempty"`
 	Exists         bool   `json:"exists"`
 	SchemaVersion  int    `json:"schema_version,omitempty"`
 	BuiltAt        string `json:"built_at,omitempty"`

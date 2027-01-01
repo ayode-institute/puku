@@ -17,6 +17,7 @@ import (
 
 // SemanticSearch ranks curated chunks by vector similarity to the query.
 func (e *Engine) SemanticSearch(ctx context.Context, query string, opts SemanticOptions) (SemanticResult, error) {
+	e.ensureSearchIndex()
 	res := SemanticResult{Query: query, Hits: []SemanticHit{}}
 	if len(e.chunks) == 0 {
 		return res, nil
